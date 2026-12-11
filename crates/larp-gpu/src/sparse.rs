@@ -219,6 +219,26 @@ fn tier(device: &ID3D12Device) -> i32 {
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
     // Graphics 2026.4 under Proton; whether the mappings are why is not shown).
+    // `LARP_WINE_NO_SPARSE` (on by default under Wine; `=0` turns it off): no reserved
+    // buffers. A session on an RTX 5070 Ti (driver 620.73, Proton + vkd3d) ended with the
+    // whole PC down, the kernel saying `intermapRegisterDmaMapping: Failed to insert new
+    // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
+    // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
+    // drives at every chunk map/unmap. Whole buffers take no such path.
+    let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
+        Ok(v) => v != "0",
+        Err(_) => crate::host::on_wine() && !crate::host::host().is_some_and(|h| h.is_amd()),
+    };
+    if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
+        tracing::warn!(
+            tier,
+            "LARP_WINE_NO_SPARSE: no reserved buffers (NVIDIA GPU VA mapping crash under Wine); ray tracing's \
+             structure memory, positions' pool and streamed geometry's buffers are made whole (LARP_WINE_NO_SPARSE=0 to undo)"
+        );
+        tier = 0;
+        TIER.store(tier, Ordering::Relaxed);
+        return tier;
+    }
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && std::env::var_os("LARP_RT_WHOLE").is_some() {
         tracing::info!(
             tier,
