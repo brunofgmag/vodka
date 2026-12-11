@@ -222,10 +222,12 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
+        if crate::crumbs::on() {
+            self.crumb.store(0, Ordering::Relaxed);
+        }
         if !on() {
             if crate::crumbs::on() {
                 self.key.store(0, Ordering::Relaxed);
-                self.crumb.store(0, Ordering::Relaxed);
             }
             return;
         }
@@ -286,7 +288,14 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        let name = name();
+        // When timestamps are on, each mark also writes a breadcrumb. The
+        // zones' key already tells when the kind of work changes.
+        if crate::crumbs::on() {
+            let id = crate::crumbs::mark(list, key, list.zones.crumb.load(Ordering::Relaxed), || name.clone());
+            list.zones.crumb.store(id, Ordering::Relaxed);
+        }
+        marked(&list.list, &list.zones, key, scope, name);
     }
 }
 
@@ -343,13 +352,12 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
-        if crate::crumbs::on() {
-            crate::crumbs::close(list, list.zones.crumb.load(Ordering::Relaxed));
-        }
-        return;
+    if on() {
+        close_on(&list.list, &list.zones);
     }
-    close_on(&list.list, &list.zones);
+    if crate::crumbs::on() {
+        crate::crumbs::close(list, list.zones.crumb.load(Ordering::Relaxed));
+    }
 }
 
 /// [`close`] of `list`, whose marks are `zones`.

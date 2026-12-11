@@ -1,14 +1,22 @@
-//! Breadcrumbs for a device removal (`LARP_CRUMBS`): where on each host queue the card was
-//! when it stopped.
+//! Breadcrumbs for a device removal (`LARP_CRUMBS`): where on each host queue the card was when it
+//! stopped.
 //!
 //! The places are the card zones' marks ([`crate::cardzones::mark`]): each change of compute
-//! program, of draw targets, or to work of the layer's own. Each mark gets a number. The list
+//! program, of a draw's pipeline, or to work of the layer's own. Each mark gets a number. The list
 //! writes it into memory the CPU reads, with `WriteBufferImmediate`: once as the work after the
-//! mark starts (`MARKER_IN`), and with `2` also the number of the mark before once the work
-//! before it has ended (`MARKER_OUT`). vkd3d-proton turns both into `vkCmdWriteBufferMarkerAMD`.
-//! The second waits for the work before it to end, and so may run apart what would have run
-//! together: `1` leaves it out. At a removal the log says, for each queue, the last work that
-//! started (and with `2` the last that ended), with the marks of the same list around them.
+//! mark starts (`MARKER_IN`), and with `2` also the number of the mark before once the work before
+//! it has ended (`MARKER_OUT`). Where the card has `VK_AMD_buffer_marker`, vkd3d-proton turns both
+//! into `vkCmdWriteBufferMarkerAMD`. NVIDIA's cards don't have it, so vkd3d-proton writes the
+//! numbers with `vkCmdUpdateBuffer` and treats each write as a copy into memory that may overlap
+//! any other resource. Each write then comes with a barrier, and the card waits at every mark. On
+//! an RTX 4080 under Proton the marks took about 5 ms a frame (22.0 against 19.8 frames a second,
+//! 2026-12-11), with draws marked by pipeline or only by their targets alike. vkd3d-proton's own
+//! breadcrumbs (`VKD3D_CONFIG=breadcrumbs`) use NVIDIA's checkpoints
+//! (`VK_NV_device_diagnostic_checkpoints`) there instead, but only in builds with tracing on, and
+//! Proton's release builds have it off. The second write also waits for the work before it to end,
+//! and so may run apart what would have run together: `1` leaves it out. At a removal the log says,
+//! for each queue, the last work that started (and with `2` the last that ended), with the marks of
+//! the same list around them.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
