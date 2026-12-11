@@ -143,7 +143,7 @@ pub(crate) fn prime(device: &ID3D12Device) {
         return;
     };
     let every_run = every_run(&match method {
-        Method::RootSignature => Vec::new(),
+        Method::RootSignature => title_at_16(crate::sampler::aniso_16()),
         Method::Pipeline => list::read(),
     });
     let began = Instant::now();
@@ -285,6 +285,21 @@ fn every_run(listed: &[Words]) -> Vec<Words> {
         }
     }
     order
+}
+
+/// The title's samplers as `LARP_ANISO_16` gives them to the host
+/// (`crate::sampler::static_sampler`), in their order, or none without it.
+/// On native Windows [`every_run`] puts the anisotropic ones at 16x after
+/// [`TITLE`], so their pipelines keep their places from run to run. Under
+/// Wine the list does it, from the start after the one that met them.
+fn title_at_16(aniso_16: bool) -> Vec<Words> {
+    if !aniso_16 {
+        return Vec::new();
+    }
+    TITLE
+        .iter()
+        .map(|w| words(&crate::sampler::static_sampler(&sampler(w), true)))
+        .collect()
 }
 
 /// What a blob's name takes for a pipeline's static samplers besides its
@@ -455,6 +470,19 @@ fn nvidia(device: &ID3D12Device) -> bool {
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
             .is_ok_and(|d| d.VendorId == 0x10de)
+    }
+}
+
+fn sampler(w: &Words) -> StaticSampler {
+    StaticSampler {
+        filter: w[0],
+        address: [w[1], w[2], w[3]],
+        mip_lod_bias: f32::from_bits(w[4]),
+        max_anisotropy: w[5],
+        comparison: w[6],
+        border: w[7],
+        min_lod: f32::from_bits(w[8]),
+        max_lod: f32::from_bits(w[9]),
     }
 }
 
@@ -655,17 +683,25 @@ fn pipeline_with(
 mod tests {
     use super::*;
 
-    fn sampler(w: &Words) -> StaticSampler {
-        StaticSampler {
-            filter: w[0],
-            address: [w[1], w[2], w[3]],
-            mip_lod_bias: f32::from_bits(w[4]),
-            max_anisotropy: w[5],
-            comparison: w[6],
-            border: w[7],
-            min_lod: f32::from_bits(w[8]),
-            max_lod: f32::from_bits(w[9]),
+    #[test]
+    fn the_titles_anisotropic_samplers_at_16x_follow_the_title_on_native_windows() {
+        assert!(title_at_16(false).is_empty());
+        let order = every_run(&title_at_16(true));
+        assert_eq!(order[..TITLE.len()], TITLE);
+        let added = &order[TITLE.len()..];
+        assert_eq!(added.len(), 4, "[10], [14], [16] and [17] in one, [18]");
+        let anisotropic = TITLE
+            .iter()
+            .filter(|w| crate::sampler::is_anisotropic(w[0]));
+        for w in anisotropic {
+            let mut at_16 = *w;
+            at_16[5] = 16;
+            assert!(added.contains(&at_16), "{w:x?}");
         }
+        let mut made = order.clone();
+        let named = name_places(&order, &mut made, &[added.to_vec()], 7);
+        assert!(!named.run_own, "every run gives them their places");
+        assert!(named.met.is_empty());
     }
 
     #[test]

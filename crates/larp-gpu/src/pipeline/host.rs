@@ -884,8 +884,9 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
-        // Each stage's static samplers, for their places (`super::samplers`).
-        let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
+        // Each stage's static samplers as the host is given them, for their
+        // places (`super::samplers`).
+        let mut sampled: Vec<Vec<larp_shader::emit::StaticSampler>> = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad, fallback)?;
@@ -1043,8 +1044,8 @@ impl HostPipeline {
                     });
                 }
             }
-            sampled.push(&t.static_samplers);
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            let statics = crate::sampler::static_samplers(&t.static_samplers);
+            for (n, s) in statics.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -1061,6 +1062,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            sampled.push(statics);
             bound.push(stage);
         }
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
@@ -1082,6 +1084,7 @@ impl HostPipeline {
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
         // Where the driver keeps the static samplers: a part of the blobs'
         // names beside the root signature.
+        let sampled: Vec<&[larp_shader::emit::StaticSampler]> = sampled.iter().map(Vec::as_slice).collect();
         let places = super::samplers::places(&host.device, &sampled);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
