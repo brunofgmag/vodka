@@ -5289,10 +5289,17 @@ mod tests {
             eprintln!("no host GPU; skipped");
             return;
         }
+        // The guard follows what the device reports, and devices differ here:
+        // vkd3d-proton offers typed buffers in R8G8B8A8_UNORM_SRGB, and the
+        // Windows drivers do not. Neither offers them in D32_FLOAT.
         for format in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT] {
-            assert!(!buffer_view_ok(format, 0, 16, 0, false, 4096, false));
-            assert!(!buffer_view_ok(format, 0, 16, 0, false, 4096, true));
+            let support = format_support(format);
+            let srv = support.contains(D3D12_FORMAT_SUPPORT1_BUFFER);
+            let uav = srv && support.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW);
+            assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, false), srv);
+            assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), uav);
         }
+        assert!(!buffer_view_ok(DXGI_FORMAT_D32_FLOAT, 0, 16, 0, false, 4096, false));
         for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT] {
             for uav in [false, true] {
                 assert!(buffer_view_ok(format, 2, 16, 0, false, 4096, uav));
