@@ -3482,6 +3482,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // live while the list holds them.
         l.flush_pending_barriers();
         l.note_rt_write();
+        structure_copy_wait(l, false);
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
@@ -3511,6 +3512,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
             }
         }
+        structure_copy_wait(l, true);
         recording.attach(l);
         if let Some(n) = compact {
             C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -5495,6 +5497,43 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
     }
+}
+
+/// A global barrier on one side of a structure copy (`CopyRaytracingAccelerationStructure`),
+/// under Wine only. Before the copy (`after` false), the builds and copies that wrote its
+/// source land before it reads. After it, the copy lands before anything sent after it.
+/// vkd3d-proton turns the UAV barriers around the copy into a barrier on the build and trace
+/// stages. The Vulkan spec allows that, but on NVIDIA's driver it did not hold the copy back:
+/// loads that compact many structures faulted the card until a barrier named the copy stage.
+/// On Windows the UAV barriers are enough, and nothing is recorded.
+fn structure_copy_wait(l: &HostList, after: bool) {
+    if !crate::host::on_wine() {
+        return;
+    }
+    let global = if after {
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        }
+    } else {
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+            AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+            AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+        }
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+    };
+    // SAFETY: an open list; a global barrier names no resource.
+    unsafe { l.list7.Barrier(&[group]) };
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
