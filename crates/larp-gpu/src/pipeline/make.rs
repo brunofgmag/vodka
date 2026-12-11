@@ -107,12 +107,12 @@ impl Pending {
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
-    /// if a draw has asked for it or if it cannot be made (which is kept
-    /// as the answer); a graphics pipeline nothing has asked for is
-    /// released, its blob on disk, and stands as not queued again. That
-    /// choice is made under the queue's lock, where a first ask queues it
-    /// ([`start`]): an ask before the choice is seen by it, and one after
-    /// finds the pipeline not queued.
+    /// if a draw has asked for it, if a draw asked for it in an earlier run
+    /// ([`kept_as_drawn`]) or if it cannot be made (which is kept as the
+    /// answer); any other graphics pipeline is released, its blob on disk,
+    /// and stands as not queued again. That choice is made under the queue's
+    /// lock, where a first ask queues it ([`start`]): an ask before the choice
+    /// is seen by it, and one after finds the pipeline not queued.
     fn make(&self) {
         if self.made.get().is_some() {
             return;
@@ -135,7 +135,9 @@ impl Pending {
         // start after the first, the listed ones with a blob on disk are passed
         // over undescribed (no shader translation, no root signature). A draw
         // asking for it since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // A pipeline a draw asked for in an earlier run is made and kept instead.
+        let drawn = !self.computes() && kept_as_drawn(&self.key);
+        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
@@ -186,7 +188,8 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let drawn = made.is_some() && drawn;
+        let keep = made.is_none() || compute || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -198,6 +201,12 @@ impl Pending {
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if drawn {
+                let kept_drawn = KEPT_DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
+                if kept_drawn.is_multiple_of(DRAWN_CHECK_STRIDE) {
+                    check_drawn_headroom();
+                }
+            }
             let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
@@ -396,6 +405,82 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Graphics pipelines kept because a draw asked for them in an earlier run
+/// ([`kept_as_drawn`]), counted in [`KEPT_FOR_DRAWS`] too.
+static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// Below this much Windows commit headroom, no more graphics pipelines are
+/// kept for having been drawn in an earlier run ([`check_drawn_headroom`]).
+/// A PC with 16 or 32 GiB then keeps room for the rest.
+const DRAWN_LOW_HEADROOM_BYTES: u64 = 4 << 30;
+/// The headroom is checked again after this many more such pipelines are kept.
+const DRAWN_CHECK_STRIDE: u64 = 64;
+/// The headroom fell under [`DRAWN_LOW_HEADROOM_BYTES`] in this run.
+static DRAWN_LOW: AtomicBool = AtomicBool::new(false);
+
+/// Whether `LARP_KEEP_DRAWN_PIPELINES` (`value`) keeps the pipelines drawn
+/// in earlier runs: it does unless it is `0`, `off`, `false` or `no`.
+fn keep_drawn_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Whether the graphics pipeline with `key` stays made once made, because a
+/// draw asked for it in an earlier run (`super::created::drawn`). If it were
+/// released at the menu, it would be made again at its first draw in the
+/// world, and that draw would wait for it within the frame's budget or be
+/// dropped. This follows larp's `LARP_KEEP_DRAWN_PIPELINES` (gamingwithhomie,
+/// 0ef11a7f).
+fn kept_as_drawn(key: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+    let on = *ON
+        .get_or_init(|| keep_drawn_on(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref()));
+    if !on || DRAWN_LOW.load(Ordering::Relaxed) {
+        return false;
+    }
+    DRAWN
+        .get_or_init(|| {
+            check_drawn_headroom();
+            let drawn = super::created::drawn();
+            tracing::info!(
+                count = drawn.len(),
+                "pipelines: the graphics pipelines draws asked for in earlier runs stay made (LARP_KEEP_DRAWN_PIPELINES=0 releases them)"
+            );
+            drawn
+        })
+        .contains(key)
+}
+
+/// Whether `commit` bytes of Windows commit headroom are too few to keep
+/// more pipelines for having been drawn in an earlier run.
+fn drawn_headroom_low(commit: u64) -> bool {
+    commit < DRAWN_LOW_HEADROOM_BYTES
+}
+
+/// Stops keeping pipelines for having been drawn in an earlier run once the
+/// commit headroom is low ([`drawn_headroom_low`]). The ones already kept
+/// stay made.
+fn check_drawn_headroom() {
+    if DRAWN_LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some((commit, _)) = avail_memory_headroom()
+        && drawn_headroom_low(commit)
+    {
+        DRAWN_LOW.store(true, Ordering::Relaxed);
+        tracing::warn!(
+            avail_commit_mb = commit >> 20,
+            floor_mb = DRAWN_LOW_HEADROOM_BYTES >> 20,
+            kept = KEPT_DRAWN.load(Ordering::Relaxed),
+            "pipelines: Windows commit headroom fell under 4 GiB, so no more pipelines drawn in earlier runs are kept"
+        );
+    }
+}
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -446,23 +531,13 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
-            let frame = crate::frame::current();
-            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                && let Some(base) = &p.base
-            {
-                // The next start makes the variant with its pipeline ([`listed`]).
-                super::created::note_quad(&base.key);
-            }
+            asked_first(p, crate::frame::current());
         }
         return made.as_ref();
     }
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
-    {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+    if p.asked.load(Ordering::Relaxed) == u64::MAX {
+        asked_first(p, frame);
     }
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
@@ -482,6 +557,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Records the first time in this run that a draw or dispatch asked for `p`
+/// (in frame `frame`). From that record, the next start makes a quad mask
+/// variant together with its base pipeline ([`listed`]) and keeps a graphics
+/// pipeline made ([`kept_as_drawn`]).
+fn asked_first(p: &Pending, frame: u64) {
+    if p.asked
+        .compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    if let Some(base) = &p.base {
+        super::created::note_quad(&base.key);
+    }
+    if !p.computes() {
+        super::created::note_drawn(&p.key);
+    }
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -2021,6 +2115,7 @@ fn say_drained() {
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            kept_drawn_earlier = KEPT_DRAWN.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
@@ -2082,5 +2177,21 @@ mod tests {
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
         assert!(!leaves(11, 12, false));
+    }
+
+    #[test]
+    fn drawn_pipelines_stay_made_unless_switched_off_or_commit_runs_low() {
+        assert!(keep_drawn_on(None));
+        assert!(keep_drawn_on(Some("")));
+        assert!(keep_drawn_on(Some("1")));
+        assert!(keep_drawn_on(Some("on")));
+        assert!(!keep_drawn_on(Some("0")));
+        assert!(!keep_drawn_on(Some("off")));
+        assert!(!keep_drawn_on(Some("FALSE")));
+        assert!(!keep_drawn_on(Some(" no ")));
+
+        assert!(drawn_headroom_low(DRAWN_LOW_HEADROOM_BYTES - 1));
+        assert!(!drawn_headroom_low(DRAWN_LOW_HEADROOM_BYTES));
+        assert!(!drawn_headroom_low(16 * GIB));
     }
 }
