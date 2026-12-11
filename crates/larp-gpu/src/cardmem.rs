@@ -518,7 +518,7 @@ pub(crate) fn pressure_tick(frame: u64) {
 }
 
 /// Free space in the texture heaps the pool's next textures are placed in,
-/// less one heap (a margin, as the pools may give an empty heap back): room
+/// less one heap (a margin, since the pools may give an empty heap back): room
 /// under the card's target for the elastic budget (`crate::pager`).
 /// (LarpCity PR #5691.)
 fn texture_heap_room() -> u64 {

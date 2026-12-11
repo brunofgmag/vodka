@@ -657,16 +657,16 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, 
     }
 }
 
-// The bytes of the pools' empty heaps together: how many there are, which the pools keep as heaps
-// empty and fill (no pass over the heaps), by each pool's heap size.
+// The bytes of the pools' empty heaps together, each counted at its pool's heap size. The pools
+// count their empty heaps as they empty and fill, so this makes no pass over the heaps.
 extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) {
     UINT64 empty = 0;
     for (int i = 0; i < 5; ++i) empty += heaps->pools[i]->GetEmptyBlockCount() * heaps->sizes[i];
     return empty;
 }
 
-// The pool holding the heap that has been empty the longest, as its index, and when it emptied
-// (`GetTickCount64`, ms); -1 with no empty heap. A pass over the heaps.
+// The index of the pool holding the heap that has been empty the longest, and when that heap
+// emptied (`GetTickCount64`, ms); -1 with no empty heap. A pass over the heaps.
 static int oldest_empty(Heaps* heaps, UINT64* since) {
     int oldest = -1;
     *since = UINT64_MAX;
