@@ -128,7 +128,8 @@ fn on() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    // Breadcrumbs name the program the card stopped in, so draws get one per pipeline too.
+    times() || crate::crumbs::on()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
@@ -210,6 +211,8 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    /// The number of the last breadcrumb ([`crate::crumbs`]; 0: none since the reset).
+    crumb: std::sync::atomic::AtomicU32,
 }
 
 impl OnList {
@@ -220,6 +223,10 @@ impl OnList {
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
         if !on() {
+            if crate::crumbs::on() {
+                self.key.store(0, Ordering::Relaxed);
+                self.crumb.store(0, Ordering::Relaxed);
+            }
             return;
         }
         self.key.store(0, Ordering::Relaxed);
@@ -271,6 +278,9 @@ fn stamps(count: u32) -> Option<Stamps> {
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
     if !on() {
+        if crate::crumbs::on() {
+            crumb(list, what | 1, name);
+        }
         return;
     }
     let scope = SCOPE.get();
@@ -278,6 +288,18 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if list.zones.key.load(Ordering::Relaxed) != key {
         marked(&list.list, &list.zones, key, scope, name());
     }
+}
+
+/// A breadcrumb before work of kind `key` if the list's last one was for another kind
+/// ([`crate::crumbs`]).
+#[inline(never)]
+fn crumb(list: &HostList, key: u64, name: impl FnOnce() -> Cow<'static, str>) {
+    if list.zones.key.load(Ordering::Relaxed) == key {
+        return;
+    }
+    list.zones.key.store(key, Ordering::Relaxed);
+    let id = crate::crumbs::mark(list, key, list.zones.crumb.load(Ordering::Relaxed), name);
+    list.zones.crumb.store(id, Ordering::Relaxed);
 }
 
 /// [`mark`] for work of the layer's own, by its name.
@@ -322,6 +344,9 @@ fn marked(
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
     if !on() {
+        if crate::crumbs::on() {
+            crate::crumbs::close(list, list.zones.crumb.load(Ordering::Relaxed));
+        }
         return;
     }
     close_on(&list.list, &list.zones);

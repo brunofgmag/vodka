@@ -83,6 +83,7 @@ pub mod frame;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
+mod crumbs;
 mod fillclose;
 mod formatviews;
 mod halves;
