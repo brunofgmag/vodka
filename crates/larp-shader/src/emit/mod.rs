@@ -619,11 +619,51 @@ fn emit_forms(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
+    lower::take_loop_barriers();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let mark = LOOP_BARRIER_FORMS.with_borrow(Vec::len);
+    let chosen = forms(c, native, p, st, io, res);
+    // A group of one console wave runs as the console runs it, with two console lanes to a host
+    // thread ([`lane_pairs`]), when the form chosen kept group barriers in a loop each lane
+    // leaves on its own ([`LOOP_BARRIER_FORMS`]). The group is then one host wave, and no
+    // barrier waits for another wave. A form that was tried and dropped does not count.
+    // CS_Tiling_Generate_Opaque (2cc4c197ee29e291) has such a form, and the form it keeps has
+    // no such loop.
+    let kept = matches!(&chosen, Ok(shader)
+        if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
+    let one_wave = matches!(native.io,
+        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
+    let paired = (kept && one_wave).then(|| lane_pairs(c, native, p));
+    LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
+    if let Some(Ok((shader, wave))) = paired
+        && wave != Some(64)
+    {
+        return Ok(shader);
+    }
+    chosen
+}
+
+thread_local! {
+    /// The DXIL of each form that [`emit_program`] lowered on this thread with group barriers
+    /// kept in a loop each lane leaves on its own ([`lower::take_loop_barriers`]). [`emit_forms`]
+    /// looks for the form it chose here.
+    static LOOP_BARRIER_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// [`emit_forms`] under the program's rules: each form in its turn.
+fn forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -1147,7 +1187,9 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads), or a group of one console wave that does: it is the one host wave, so each
+/// lane of a pair reads and writes its own addresses of the group memory in the console's
+/// order, and a group barrier is left as the fence of memory it was.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -1251,8 +1293,14 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let lowered = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts));
+    // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
+    let loop_barriers = lower::take_loop_barriers();
+    let mut l = lowered?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
+    if loop_barriers {
+        LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
