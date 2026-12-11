@@ -5995,7 +5995,10 @@ impl Module {
                 // no allocation owns. A read of a bound constant view has no
                 // such guard and may move.
                 if short.starts_with("cbufferLoadLegacy") {
-                    return in_header || args.get(1).is_some_and(|&h| self.singleton_binding(h).is_some());
+                    return in_header
+                        || args
+                            .get(1)
+                            .is_some_and(|&h| self.singleton_binding(h).is_some());
                 }
                 true
             }
@@ -10761,20 +10764,40 @@ mod pr3145_tests {
 
     #[test]
     fn a_constant_read_from_a_heap_slot_stays_in_its_branch_of_a_loop() {
-        let Kit { mut m, b: pre, writes, .. } = kit();
+        let Kit {
+            mut m,
+            b: pre,
+            writes,
+            ..
+        } = kit();
         let i1t = m.int(1);
         let i8t = m.int(8);
         let i32t = m.int(32);
         let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
         let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
         let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
-        let create = m.function("dx.op.createHandleFromBinding", create_ty, Some(Attr::ReadNone), false);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
         let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
-        let create_heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let create_heap = m.function(
+            "dx.op.createHandleFromHeap",
+            heap_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
         let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
         let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
         let cb_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
-        let cbuffer = m.function("dx.op.cbufferLoadLegacy.i32", cb_ty, Some(Attr::ReadOnly), false);
+        let cbuffer = m.function(
+            "dx.op.cbufferLoadLegacy.i32",
+            cb_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
         let gid_ty = m.func_ty(i32t, vec![i32t]);
         let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
 
@@ -10830,8 +10853,16 @@ mod pr3145_tests {
                 .map(|&id| V::Inst(id))
                 .collect()
         };
-        assert_eq!(reads_in(arm), vec![from_heap], "the heap slot's constant read stays behind its check");
-        assert_eq!(reads_in(pre), vec![from_bound], "the bound constant view's read leaves the loop");
+        assert_eq!(
+            reads_in(arm),
+            vec![from_heap],
+            "the heap slot's constant read stays behind its check"
+        );
+        assert_eq!(
+            reads_in(pre),
+            vec![from_bound],
+            "the bound constant view's read leaves the loop"
+        );
     }
 
     #[test]
