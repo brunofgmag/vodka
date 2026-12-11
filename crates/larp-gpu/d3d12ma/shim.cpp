@@ -641,15 +641,63 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
     return hr;
 }
 
-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
-// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
+// The pools' heaps: their count and bytes (a pass over them, for a line said now and then), and how
+// many of them are empty and kept. What `larp_d3d12ma_bytes` counts beyond these bytes is in heaps
+// of one texture.
+extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, UINT64* spare) {
     *count = 0;
     *bytes = 0;
+    *spare = 0;
     for (D3D12MA::Pool* pool : heaps->pools) {
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+        *spare += pool->GetEmptyBlockCount();
+    }
+}
+
+// The bytes of the pools' empty heaps together: how many there are, which the pools keep as heaps
+// empty and fill (no pass over the heaps), by each pool's heap size.
+extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) {
+    UINT64 empty = 0;
+    for (int i = 0; i < 5; ++i) empty += heaps->pools[i]->GetEmptyBlockCount() * heaps->sizes[i];
+    return empty;
+}
+
+// The pool holding the heap that has been empty the longest, as its index, and when it emptied
+// (`GetTickCount64`, ms); -1 with no empty heap. A pass over the heaps.
+static int oldest_empty(Heaps* heaps, UINT64* since) {
+    int oldest = -1;
+    *since = UINT64_MAX;
+    for (int i = 0; i < 5; ++i) {
+        UINT64 at = 0;
+        if (heaps->pools[i]->GetOldestEmptySince(&at) && at < *since) {
+            oldest = i;
+            *since = at;
+        }
+    }
+    return oldest;
+}
+
+// How long, in ms, the heap that has been empty the longest has been empty, whichever pool holds
+// it; 0 with none. A pass over the heaps: for a line, not a frame.
+extern "C" UINT64 larp_d3d12ma_oldest_empty_ms(Heaps* heaps) {
+    UINT64 since = 0;
+    return oldest_empty(heaps, &since) >= 0 ? GetTickCount64() - since : 0;
+}
+
+// Gives empty heaps back to the driver until the pools together hold `max_bytes` of them or fewer,
+// the heap that has been empty the longest first, whichever pool holds it (the ceiling is
+// `crate::cardmem`'s word, by the card's room). A pool gives no heap back when it empties: a heap
+// given back the moment it emptied had a late read of the title's land in its range, so the heaps
+// emptied last are the ones kept. Cheap while the pools hold no more than `max_bytes`.
+extern "C" void larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes) {
+    UINT64 empty = larp_d3d12ma_empty_bytes(heaps);
+    while (empty > max_bytes) {
+        UINT64 since = 0;
+        int oldest = oldest_empty(heaps, &since);
+        if (oldest < 0 || !heaps->pools[oldest]->ReleaseOldestEmptyBlock()) break;
+        empty -= heaps->sizes[oldest];
     }
 }
