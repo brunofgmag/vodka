@@ -1093,8 +1093,8 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
-        // Where the driver keeps the static samplers (`super::samplers`).
-        let mut places: Vec<u8> = Vec::new();
+        // Each stage's static samplers, for their places (`super::samplers`).
+        let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad, fallback, lean)?;
@@ -1464,7 +1464,7 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
+            sampled.push(&t.static_samplers);
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -1518,6 +1518,9 @@ impl HostPipeline {
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
             return refuse("root signature still exceeds 64 DWORDs", shaders);
         }
+        // Where the driver keeps the static samplers: a part of the blobs'
+        // names beside the root signature.
+        let places = super::samplers::places(&host.device, &sampled);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) if can_fallback => {
@@ -1570,15 +1573,6 @@ impl HostPipeline {
                 None
             }
         };
-        // Only names the cached blobs from here on.
-        let root_blob: Cow<'_, [u8]> = if places.is_empty() {
-            Cow::Borrowed(&root_blob)
-        } else {
-            let mut combined = Vec::with_capacity(root_blob.len() + places.len());
-            combined.extend_from_slice(&root_blob);
-            combined.extend_from_slice(&places);
-            Cow::Owned(combined)
-        };
         let code = |i: usize| {
             dxils.get(i).and_then(|o| o.as_deref()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1595,7 +1589,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &places, &[code_bytes(&code(0))], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1676,6 +1670,7 @@ impl HostPipeline {
             let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
+                &places,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             );
@@ -1770,18 +1765,21 @@ impl HostPipeline {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
+                &places,
                 &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
             None if zero_gs_rect => super::blobs::name(
                 "graphics rectangles zero-gs",
                 &root_blob,
+                &places,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             ),
             None => super::blobs::name(
                 "graphics",
                 &root_blob,
+                &places,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             ),
