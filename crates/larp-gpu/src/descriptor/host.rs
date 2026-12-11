@@ -475,8 +475,9 @@ impl HostHeap {
         // `STAGED` region holds its own resources in `super::stage::Staged`
         // and never touches `HostHeap::kept`.
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
-        // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // The dynamic slots that are never handed out: the heap view's, the
+        // loop report's and the null buffer views'.
+        let fixed = larp_shader::emit::NULL_BUFFERS_PAST_HEAP_VIEW + larp_shader::emit::NULL_BUFFERS.len() as u32;
         let h = HostHeap {
             heap,
             cpu,
@@ -502,8 +503,9 @@ impl HostHeap {
                 .collect(),
             kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
-            // `HostHeap::heap_view`; with the loop report its second is
-            // the report's, `crate::loopreport`.)
+            // `HostHeap::heap_view`; its second is the loop report's with
+            // the loop report, `crate::loopreport`, and null without; the
+            // null buffer views follow, `HostHeap::null_buffers`.)
             next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -529,6 +531,7 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            h.null_buffers();
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
@@ -575,6 +578,18 @@ impl HostHeap {
             }
         }
         Ok(())
+    }
+
+    /// Makes the null buffer views (`larp_shader::emit::NULL_BUFFERS`) in
+    /// their slots past the heap view's: what a buffer access through a
+    /// title slot that holds no buffer view reads instead
+    /// (`larp_shader::emit::null_buffer_slot`). The slots are never handed
+    /// out.
+    fn null_buffers(&self) {
+        let first = self.dynamic_base + larp_shader::emit::NULL_BUFFERS_PAST_HEAP_VIEW;
+        for (k, view) in larp_shader::emit::NULL_BUFFERS.into_iter().enumerate() {
+            null_buffer_of(view, self.cpu(first + k as u32));
+        }
     }
 
     /// A plain point sampler at slot `index`, for sampler slots without a
@@ -4078,7 +4093,18 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let desc = null_buffer_view_desc();
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+    };
+    crate::shows::wrote(at, None, "null");
+}
+
+/// A null raw buffer shader resource view.
+fn null_buffer_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -4089,12 +4115,66 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
                 ..Default::default()
             },
         },
+    }
+}
+
+/// A null typed buffer shader resource view of `format`.
+fn null_typed_buffer_view_desc(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    }
+}
+
+/// A null raw unordered buffer view.
+fn null_raw_uav_desc() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+/// A null typed unordered buffer view of `format`.
+fn null_typed_uav_desc(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        ..Default::default()
+    }
+}
+
+/// The null buffer view `view` at `at` ([`HostHeap::null_buffers`]): a raw
+/// one as [`null_buffer_view`] makes its own, a typed one in R32 of its
+/// channels. GPU-based validation checks that the view under a handle is
+/// of the handle's kind, so each kind of buffer handle has its own.
+fn null_buffer_of(view: larp_shader::emit::NullBuffer, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    use larp_shader::emit::NullChannels;
+    let Some(host) = host() else { return };
+    let format = match view.channels {
+        NullChannels::Raw => None,
+        NullChannels::Unsigned => Some(DXGI_FORMAT_R32_UINT),
+        NullChannels::Signed => Some(DXGI_FORMAT_R32_SINT),
+        NullChannels::Float => Some(DXGI_FORMAT_R32_FLOAT),
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
+        if view.unordered {
+            let desc = format.map_or_else(null_raw_uav_desc, null_typed_uav_desc);
+            host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at);
+        } else {
+            let desc = format.map_or_else(null_buffer_view_desc, null_typed_buffer_view_desc);
+            host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+        }
+    }
     crate::shows::wrote(at, None, "null");
 }
 

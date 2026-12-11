@@ -144,7 +144,10 @@ pub use f16native::{
 pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
-pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+pub use shader::{
+    MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, NULL_BUFFERS, NULL_BUFFERS_PAST_HEAP_VIEW, NullBuffer, NullChannels,
+    mesh_report_cell, mesh_report_slot, null_buffer_slot,
+};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
