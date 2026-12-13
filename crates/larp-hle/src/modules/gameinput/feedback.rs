@@ -1,6 +1,8 @@
 //! The title scales its own effects. At zero it can still submit nonzero
-//! GameInput levels, trigger effects and PadHaptics audio. Mute all three,
-//! without applying a second gain curve at any other slider position.
+//! GameInput levels, trigger effects and PadHaptics audio. Mute everything
+//! that vibrates, without applying a second gain curve at any other slider
+//! position. Adaptive-trigger resistance does not vibrate and has its own
+//! setting (`LARP_DS_TRIGGERS`, `LARP_DS_TRIGGER_STRENGTH`), so it stays.
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::{haptics, playstation};
@@ -50,7 +52,7 @@ pub(crate) fn set_feedback_strength(strength: u32) {
     if previous != next {
         GENERATION.store(next.0, Ordering::Release);
         if !next.enabled() {
-            playstation::clear_triggers();
+            playstation::clear_levels();
             haptics::clear_pending();
         }
         tracing::info!(
