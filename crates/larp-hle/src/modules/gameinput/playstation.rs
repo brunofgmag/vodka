@@ -4006,7 +4006,13 @@ mod tests {
         set_feedback_strength(0);
         assert_eq!(triggers().left, held);
         assert_eq!(modes(), (0x21, 0));
-        // So does the vibration `SetRumble` asks for.
+        // Still held when turned up: it goes on, as the title does not send
+        // it again.
+        set_feedback_strength(10);
+        assert_eq!(modes(), (0x21, 0x26));
+        set_feedback_strength(0);
+        assert_eq!(modes(), (0x21, 0));
+        // Nor does the vibration `SetRumble` asks for start.
         set_levels(Feedback::current(), 1.0, 1.0);
         assert_eq!(modes(), (0x21, 0));
 
