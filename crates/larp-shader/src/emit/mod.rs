@@ -2378,3 +2378,89 @@ mod paired_retry_tests {
         assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
     }
 }
+
+/// What `LARP_LEGACY_MUL_PLAIN` names: the programs whose legacy products (`v_mul_legacy_f32`,
+/// where `0 × anything` is +0) are translated as plain products, without the zero test
+/// ([`lower`]'s `legacy_mul`).
+///
+/// It is off by default. A plain product is NaN where one factor is 0 and the other an infinity
+/// or NaN, and -0 where the console gives +0, so a program it takes can draw what the console
+/// never does. The zero tests cost the heaviest programs 15% to 20% of their code on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LegacyMulPlain {
+    /// Not set, `0`, `off`, `none`, `false`, `no`, or a list with an entry that is no hash.
+    None,
+    /// `all`: every program.
+    All,
+    /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas).
+    Named(Vec<u64>),
+}
+
+/// [`LegacyMulPlain`] of a `LARP_LEGACY_MUL_PLAIN` value.
+fn read_legacy_mul_plain(value: Option<&str>) -> LegacyMulPlain {
+    let v = value.map(str::trim).unwrap_or_default();
+    if v.is_empty() || KILLS_GO_ON_NONE.contains(&v.to_ascii_lowercase().as_str()) {
+        return LegacyMulPlain::None;
+    }
+    if v.eq_ignore_ascii_case("all") {
+        return LegacyMulPlain::All;
+    }
+    let mut named = Vec::new();
+    for entry in v.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let digits = entry.strip_prefix("0x").or_else(|| entry.strip_prefix("0X")).unwrap_or(entry);
+        match (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten() {
+            Some(h) => named.push(h),
+            None => return LegacyMulPlain::None,
+        }
+    }
+    named.sort_unstable();
+    named.dedup();
+    LegacyMulPlain::Named(named)
+}
+
+/// Whether the program being emitted on this thread has its legacy products translated as
+/// plain ones ([`LegacyMulPlain`]). The shader cache keys on the switch's value
+/// ([`crate::SWITCHES`]).
+pub(crate) fn legacy_mul_plain() -> bool {
+    static ASKED: std::sync::OnceLock<LegacyMulPlain> = std::sync::OnceLock::new();
+    match ASKED.get_or_init(|| read_legacy_mul_plain(std::env::var("LARP_LEGACY_MUL_PLAIN").ok().as_deref())) {
+        LegacyMulPlain::None => false,
+        LegacyMulPlain::All => true,
+        LegacyMulPlain::Named(named) => named.binary_search(&by_hash::current_hash()).is_ok(),
+    }
+}
+
+#[cfg(test)]
+mod legacy_mul_plain_tests {
+    use super::{LegacyMulPlain, read_legacy_mul_plain};
+
+    const A: u64 = 0x8bbc_bda6_008e_aa37;
+    const B: u64 = 0x776d_835d_a5ff_a646;
+
+    #[test]
+    fn unset_and_off_take_no_program() {
+        for off in [None, Some(""), Some("  "), Some("0"), Some("off"), Some(" NONE "), Some("false"), Some("no")] {
+            assert_eq!(read_legacy_mul_plain(off), LegacyMulPlain::None, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn all_takes_every_program() {
+        for all in ["all", " ALL "] {
+            assert_eq!(read_legacy_mul_plain(Some(all)), LegacyMulPlain::All, "{all:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_names_its_programs_in_order() {
+        let asked = read_legacy_mul_plain(Some(" 8BBCBDA6008EAA37 , 0x776d835da5ffa646,8bbcbda6008eaa37,"));
+        assert_eq!(asked, LegacyMulPlain::Named(vec![B, A]));
+    }
+
+    #[test]
+    fn a_list_with_an_entry_that_is_no_hash_takes_no_program() {
+        for bad in ["maybe", "8bbcbda6", "8bbcbda6008eaa37,xyz", "1", "all,8bbcbda6008eaa37", "0x08bbcbda6008eaa37"] {
+            assert_eq!(read_legacy_mul_plain(Some(bad)), LegacyMulPlain::None, "{bad:?}");
+        }
+    }
+}

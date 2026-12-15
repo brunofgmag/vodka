@@ -6800,6 +6800,9 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
+        if super::legacy_mul_plain() {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
         let fast_mul = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
         let a_non_fin = self.s.m.may_be_non_finite(a, 3);
         let b_non_fin = self.s.m.may_be_non_finite(b, 3);
