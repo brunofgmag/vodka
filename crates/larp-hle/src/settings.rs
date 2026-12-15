@@ -1040,6 +1040,16 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
+/// Whether the UI plane is on at a 4K output too (`LARP_FG_UI_ALPHA=1`):
+/// DLSS-G then gets the picture without the interface as the first plane
+/// and the interface's alpha from the second (`larp_gpu`'s `ui_alpha`). The
+/// back-buffer budget (`apps/larp` hooks' `backbuffer_budget`) counts the
+/// plane when this is on.
+pub fn interface_plane_at_4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_FG_UI_ALPHA"))
+}
+
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
@@ -1082,7 +1092,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         }
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !interface_plane_at_4k() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);

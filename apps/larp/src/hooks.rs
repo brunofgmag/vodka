@@ -615,7 +615,7 @@ fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> 
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) {
+    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) && !larp_hle::settings::interface_plane_at_4k() {
         0
     } else {
         let (ui_w, ui_h) = ui.unwrap_or_else(|| larp_game::settings::ui_plane(w, h));

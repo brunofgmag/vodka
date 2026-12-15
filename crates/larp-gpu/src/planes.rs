@@ -51,6 +51,10 @@ float3 linear_to_pq(float3 nits) {
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
+    // flags & 4: only the plane's alpha, into a one-channel target (`crate::ui_alpha`)
+    if ((flags & 4u) != 0u) {
+        return float4(saturate(col.a), 0.0, 0.0, 0.0);
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -257,6 +261,39 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    let hdr = crate::hdr::hdr_active();
+    let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+    draw(host, list, back, size, format, plane, viewed, blend, flags)
+}
+
+/// Records into `list`, as [`record`] does, the draw of only `plane`'s
+/// alpha over all of `alpha`, a render target of `size` in
+/// `crate::ui_alpha::FORMAT`, in place of what it holds.
+pub(crate) fn record_alpha(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    alpha: &ID3D12Resource,
+    size: [u32; 2],
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+) -> bool {
+    draw(host, list, alpha, size, crate::ui_alpha::FORMAT, plane, viewed, false, 4)
+}
+
+/// The draw [`record`] and [`record_alpha`] make, with the shader's
+/// `flags`.
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    flags: u32,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -280,8 +317,6 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
         let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);

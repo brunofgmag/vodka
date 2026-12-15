@@ -1939,7 +1939,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -2135,6 +2135,17 @@ fn streamline_frame(
                 }
             }
         }
+        // The interface's alpha, from the title's interface plane, beside the
+        // picture without the interface only (`crate::ui_alpha`).
+        // The title's plane is read where its layout holds a shader's read or
+        // bracketed to where one does.
+        let ui_alpha = over.first().filter(|_| hudless.is_some() && crate::ui_alpha::wanted()).and_then(|plane| {
+            let (read, unread) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+            crate::barriers::record_textures(list, &read);
+            let alpha = crate::ui_alpha::record(host, list, &plane.0.texture, plane.1, window);
+            crate::barriers::record_textures(list, &unread);
+            alpha
+        });
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
             frame,
@@ -2158,6 +2169,11 @@ fn streamline_frame(
                 texture: &f.texture,
                 state: crate::framewarp::field::REST.0 as u32,
                 extent: extent(f.size[0], f.size[1]),
+            }),
+            ui_alpha.as_ref().map(|alpha| crate::streamline::Tag {
+                texture: alpha,
+                state: crate::ui_alpha::REST.0 as u32,
+                extent: extent(window[0], window[1]),
             }),
         );
     });

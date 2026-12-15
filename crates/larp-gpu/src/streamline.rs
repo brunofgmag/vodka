@@ -77,6 +77,9 @@ const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
 /// Streamline 2.14.16 sl_core_types.h, kBufferTypeBidirectionalDistortionField.
 const BUFFER_DISTORTION: u32 = 50;
+/// Streamline 2.x sl_consts.h, kBufferTypeUIAlpha: the interface's alpha alone
+/// (`crate::ui_alpha`).
+const BUFFER_UI_ALPHA: u32 = 69;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -1004,10 +1007,18 @@ pub(crate) struct Tag<'a> {
     pub extent: Extent,
 }
 
-/// Tags frame `frame`'s depth, motion vectors and (if there is one) its
-/// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
+/// Tags frame `frame`'s depth, motion vectors and (where there are) its
+/// HUD-less picture, distortion field and interface alpha on `list`, which
+/// runs before its present: Streamline copies each there.
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    distortion: Option<Tag>,
+    ui_alpha: Option<Tag>,
+) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -1037,8 +1048,9 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
         hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
         distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
+        ui_alpha.as_ref().map(|a| (resource(a), BUFFER_UI_ALPHA, a.extent)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 5, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
@@ -1116,11 +1128,11 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             mvec_buffer_format: 0,
             depth_buffer_format: 0,
             hudless_buffer_format: 0,
-            ui_buffer_format: 0,
+            ui_buffer_format: crate::ui_alpha::format(),
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: u8::from(crate::ui_alpha::wanted()),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.

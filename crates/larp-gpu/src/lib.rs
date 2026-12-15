@@ -133,6 +133,7 @@ mod texlevels;
 mod texture;
 mod titleviews;
 mod planes;
+mod ui_alpha;
 mod stall;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
