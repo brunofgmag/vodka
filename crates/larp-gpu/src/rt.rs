@@ -1204,8 +1204,8 @@ impl<T> Versions<T> {
         self.pending.last().into_iter().chain(self.submitted.as_ref()).max_by_key(|g| g.build)
     }
 
-    /// Only earlier commands in this recording are ordered before its TLAS.
-    /// A foreign recording can be cancelled even after we upload the table.
+    /// Only earlier commands in this recording and submitted writers are
+    /// visible to a build or trace. A foreign recording can still be cancelled.
     fn for_list(&self, list: u64) -> Option<&Arc<Generation<T>>> {
         self.pending.iter().rev().find(|g| g.list == list).or(self.submitted.as_ref())
     }
@@ -2127,29 +2127,42 @@ fn keep_generation(list: &HostList, g: Arc<Generation>) {
 /// The recorded binding may run before, between, or after queued rebuilds.
 /// Snapshot both the submitted owner and all still-recordable generations.
 /// A later writer retires the previous submitted owner behind the GPU fence.
-fn readers(title: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
+fn readers(title: u64, list: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
     let guard = map_read();
-    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| s.top) else {
+    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)) else {
         return smallvec::SmallVec::new();
     };
     let slots = heap_slots();
     let built = slots.as_ref().and_then(|h| h.built.get(&title)).and_then(|shown| shown.generation.as_ref());
+    direct_readers(s, list, built)
+}
+
+/// The first owner supplies both addresses for a direct trace. A pending
+/// build on another list may never execute, even if we keep its buffers
+/// alive. Use the same visibility rule as the BLAS table in `live`.
+fn direct_readers<T>(
+    s: &Versions<T>,
+    list: u64,
+    built: Option<&Arc<Generation<T>>>,
+) -> smallvec::SmallVec<[Arc<Generation<T>>; 4]> {
     let mut held = smallvec::SmallVec::new();
-    readers_into(s, built, &mut held);
+    if let Some(bound) = s.for_list(list) {
+        readers_into(s, bound, built, &mut held);
+    }
     held
 }
 
-/// [`readers`] of the top level `s` with `built` (its last published generation in
-/// [`HEAP_SLOTS`]), appended to `held`: the newest, every other outstanding one, and `built`
-/// if neither is it. The caller holds MAP (read) and then HEAP_SLOTS, in that order.
+/// Append `first`, the other outstanding generations, and the last published
+/// generation if distinct. The caller holds MAP (read) and then HEAP_SLOTS.
 fn readers_into<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
     s: &Versions<T>,
+    first: &Arc<Generation<T>>,
     built: Option<&Arc<Generation<T>>>,
     held: &mut smallvec::SmallVec<A>,
 ) {
     let start = held.len();
-    held.push(s.latest().unwrap().clone());
-    held.extend(s.readers().filter(|g| g.build != s.build).cloned());
+    held.push(first.clone());
+    held.extend(s.readers().filter(|g| g.build != first.build).cloned());
     if let Some(g) = built
         && !held[start..].iter().any(|owner| Arc::ptr_eq(owner, g))
     {
@@ -2272,8 +2285,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title {
-        let held = readers(title);
-        if let Some(s) = held.first() {
+        let held = readers(title, list.id());
+        if let Some(s) = held.first().filter(|s| s.top) {
             let binding = (s.gpu, pool + s.range.as_ref().map_or(0, |r| r.at));
             for g in held {
                 keep_generation(list, g);
@@ -3057,7 +3070,7 @@ fn slot_owners(
         for title in titles.iter() {
             if let Some(s) = m.get(&title).filter(|s| s.top) {
                 let g = built.and_then(|b| b.get(&title)).and_then(|shown| shown.generation.as_ref());
-                readers_into(s, g, held);
+                readers_into(s, s.latest().unwrap(), g, held);
             }
         }
     }
@@ -7889,7 +7902,7 @@ mod cpu_overhaul_tests {
     use super::{
         AcceptedBuild, COPY_ACCESS, DestBatch, HEAP_SLOTS, ListAccess, LiveCache, PostCopyBarriers, PublishedInto,
         Recordings, SLOTS_EPOCH, Shown, SlotNow, Structure, Titles, Versions, heap_slots_mut, map, map_read,
-        publish_builds, readers_into, slot_owners, slots_snapshot, still_previous,
+        direct_readers, publish_builds, readers_into, slot_owners, slots_snapshot, still_previous,
     };
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -7924,6 +7937,37 @@ mod cpu_overhaul_tests {
         assert_eq!(all, (0..40u64).map(|i| i * 0x100).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn direct_trace_ignores_a_foreign_first_build_until_submission() {
+        let mut v = Versions::<u32>::new();
+        let first = v.record_on(1, false, 10);
+        assert!(direct_readers(&v, 20, None).is_empty());
+        assert!(Arc::ptr_eq(&direct_readers(&v, 10, None)[0], &first));
+        v.submit(&first, false).unwrap();
+        assert!(Arc::ptr_eq(&direct_readers(&v, 20, None)[0], &first));
+    }
+
+    #[test]
+    fn direct_trace_binds_its_own_or_submitted_tlas_and_keeps_all_owners() {
+        // A TLAS address and its companion instance array must come from the same build.
+        let mut v = Versions::<(u64, u64)>::new();
+        let submitted = v.record_on((0x1000, 16), false, 10);
+        v.submit(&submitted, false).unwrap();
+        // An in-place rebuild can reuse both addresses but has different owners.
+        let own = v.record_on(submitted.data, false, 20);
+        let foreign = v.record_on((0x2000, 48), true, 30);
+        let held = direct_readers(&v, 20, Some(&submitted));
+        assert!(Arc::ptr_eq(&held[0], &own));
+        assert_eq!(held.len(), 3);
+        assert!(held.iter().any(|g| Arc::ptr_eq(g, &foreign)));
+        assert!(held.iter().any(|g| Arc::ptr_eq(g, &submitted)));
+        assert!(Arc::ptr_eq(&direct_readers(&v, 40, None)[0], &submitted));
+        v.take_pending(&foreign).unwrap();
+        assert!(Arc::ptr_eq(&direct_readers(&v, 20, None)[0], &own));
+        v.take_pending(&own).unwrap();
+        assert!(Arc::ptr_eq(&direct_readers(&v, 20, None)[0], &submitted));
+    }
+
     /// The batched readers keep the newest, every other outstanding
     /// generation and the published one, each once.
     #[test]
@@ -7933,7 +7977,7 @@ mod cpu_overhaul_tests {
         assert!(v.submit(&a, false).is_some());
         let b = v.record_on(2u32, false, 2);
         let mut held: smallvec::SmallVec<[Arc<super::Generation<u32>>; 8]> = smallvec::SmallVec::new();
-        readers_into(&v, Some(&a), &mut held);
+        readers_into(&v, v.latest().unwrap(), Some(&a), &mut held);
         assert_eq!(held.len(), 2);
         assert!(Arc::ptr_eq(&held[0], &b));
         assert!(Arc::ptr_eq(&held[1], &a));
@@ -7941,7 +7985,7 @@ mod cpu_overhaul_tests {
         let mut w: Versions<u32> = Versions::new();
         let c = w.record_on(3u32, false, 1);
         let published = Arc::new(super::Generation { allocation: 0, build: 0, list: 0, data: 9u32 });
-        readers_into(&w, Some(&published), &mut held);
+        readers_into(&w, w.latest().unwrap(), Some(&published), &mut held);
         assert_eq!(held.len(), 4);
         assert!(Arc::ptr_eq(&held[2], &c));
         assert!(Arc::ptr_eq(&held[3], &published));
