@@ -952,11 +952,11 @@ pub(crate) struct HostPipeline {
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
     pub(crate) root_unk: Option<windows::core::IUnknown>,
-    /// Vertex, then pixel stage, or the compute stage.
     /// At least one stage needs the descriptor list or promoted table context.
     pub(crate) uses_lists: bool,
     pub(crate) has_promoted_srvs: bool,
     pub(crate) has_promoted_cbvs: bool,
+    /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
