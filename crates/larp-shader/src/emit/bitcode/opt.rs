@@ -2288,6 +2288,7 @@ impl Module {
             self.narrow_raw_loads();
         }
         if passes & DEAD != 0 {
+            self.dedup_discards();
             self.drop_dead();
             self.dedup_barriers();
             self.narrow_barrier_modes();
@@ -2373,6 +2374,89 @@ impl Module {
             return Some(bits as u32);
         }
         None
+    }
+
+    /// Drops duplicate `dx.op.discard` calls with the same condition (or constant
+    /// `false`) within a block, and strips dead discarded-lane `select` arms on
+    /// `dx.op.storeOutput.*` values that follow a `dx.op.discard` in the same block.
+    fn dedup_discards(&mut self) {
+        let is_not_of = |m: &Module, a: V, b: V| -> bool {
+            let check = |cand: V, target: V| -> bool {
+                if let Some(&Op::Bin(Bin::Xor, x, y)) = m.op_of(cand) {
+                    (x == target && m.int_k(y) == Some((1, 1)))
+                        || (y == target && m.int_k(x) == Some((1, 1)))
+                } else {
+                    false
+                }
+            };
+            check(a, b) || check(b, a)
+        };
+
+        for b in 0..self.blocks.len() {
+            if self.blocks[b].body.is_empty() {
+                continue;
+            }
+            let mut seen_discards: Vec<V> = Vec::new();
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            let mut keep = vec![true; body.len()];
+            let mut changed = false;
+
+            for (pos, &inst_idx) in body.iter().enumerate() {
+                let (is_discard, is_store_out, arg1, arg4) =
+                    match &self.insts[inst_idx as usize].op {
+                        Op::Call(f, args) => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            if name == "dx.op.discard" && args.len() >= 2 {
+                                (true, false, Some(args[1]), None)
+                            } else if name.starts_with("dx.op.storeOutput.") && args.len() >= 5 {
+                                (false, true, None, Some(args[4]))
+                            } else {
+                                (false, false, None, None)
+                            }
+                        }
+                        _ => (false, false, None, None),
+                    };
+
+                if is_discard && let Some(cond) = arg1 {
+                    if self.int_k(cond) == Some((1, 0)) || seen_discards.contains(&cond) {
+                        keep[pos] = false;
+                        changed = true;
+                    } else {
+                        seen_discards.push(cond);
+                    }
+                } else if is_store_out
+                    && !seen_discards.is_empty()
+                    && let Some(val) = arg4
+                    && let Some(&Op::Select(sel_c, t, f)) = self.op_of(val)
+                {
+                    let mut replacement = None;
+                    for &disc_cond in &seen_discards {
+                        if sel_c == disc_cond {
+                            replacement = Some(f);
+                            break;
+                        } else if is_not_of(self, sel_c, disc_cond) {
+                            replacement = Some(t);
+                            break;
+                        }
+                    }
+                    if let Some(live_val) = replacement
+                        && let Op::Call(_, ref mut args) = self.insts[inst_idx as usize].op
+                    {
+                        args[4] = live_val;
+                    }
+                }
+            }
+
+            if changed {
+                let mut k = 0;
+                body.retain(|_| {
+                    let r = keep[k];
+                    k += 1;
+                    r
+                });
+            }
+            self.blocks[b].body = body;
+        }
     }
 
     /// Drops redundant back-to-back `dx.op.barrier` calls within a block when no
@@ -15555,6 +15639,64 @@ mod tests {
         assert!(matches!(
             &s.m.insts[keep_id as usize].op,
             Op::Call(_, args) if args[2] == guard3
+        ));
+    }
+
+    #[test]
+    fn dedup_discards_drops_duplicates_and_strips_dead_store_output_select_arm() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let i1t = s.t.i1;
+        let i8t = s.m.int(8);
+        let i32t = s.t.i32;
+        let void = s.t.void;
+        let p_a = s.m.global("live", f32t, 3);
+        let p_b = s.m.global("dead", f32t, 3);
+        let p_c = s.m.global("cond", i32t, 3);
+        let live_val = s.m.load(b, p_a);
+        let dead_val = s.m.load(b, p_b);
+        let raw_c = s.m.load(b, p_c);
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let c0 = s.m.int_const(i8t, 0);
+        let live_cond = s.m.cmp(b, pred::NE, raw_c, k0);
+        let t_true = s.m.int_const(i1t, 1);
+        let disc_cond = s.m.bin(b, Bin::Xor, live_cond, t_true);
+        let sel_live = s.m.select(b, live_cond, live_val, dead_val);
+        let sel_inv = s.m.select(b, disc_cond, dead_val, live_val);
+        let f_false = s.m.int_const(i1t, 0);
+
+        s.op(b, "discard", Attr::NoUnwind, void, 82, &[f_false]);
+        s.op(b, "discard", Attr::NoUnwind, void, 82, &[disc_cond]);
+        let st0 = s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k0, k0, c0, sel_live]);
+        s.op(b, "discard", Attr::NoUnwind, void, 82, &[disc_cond]);
+        let st1 = s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k1, k0, c0, sel_inv]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(DEAD);
+
+        let discard_count = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(
+                    &s.m.insts[id as usize].op,
+                    Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.discard"
+                )
+            })
+            .count();
+        assert_eq!(discard_count, 1, "duplicate and false discards must be dropped");
+
+        let V::Inst(st0_id) = st0 else { unreachable!() };
+        let V::Inst(st1_id) = st1 else { unreachable!() };
+        assert!(matches!(
+            &s.m.insts[st0_id as usize].op,
+            Op::Call(_, args) if args[4] == live_val
+        ));
+        assert!(matches!(
+            &s.m.insts[st1_id as usize].op,
+            Op::Call(_, args) if args[4] == live_val
         ));
     }
 
