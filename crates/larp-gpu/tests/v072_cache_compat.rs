@@ -99,7 +99,7 @@ fn translation_inputs() {
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "4834b98eaa4572452af5bab268d9175fbb5d0cfd81e8b23ba9098eb6e540fc35",
+        "068417bed86e03d07eff184743573f5bbb1a0c55e062903be3a92c051f938b18",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -115,7 +115,7 @@ fn translation_inputs() {
     pin(
         "per-program rules",
         rules,
-        "898772a691410a2ce5cb5b6f1a71c9db34112bf012cab12c413baccec665b071",
+        "591c343bd9bc232d92c684a4ef22ad7ed39cdad8817bab7a8a62486d65f4256b",
     );
 }
 
@@ -182,7 +182,7 @@ fn pipeline_keys() {
     pin(
         "compute pipeline construction",
         [part],
-        "435e7ce0b328b10132fad9cfc1b1ff7d039dca5df268e47c9bdca1523313935f",
+        "fca952488b85f1977194c8beb3f458512b8c4336330dd73bbdb335d9d89ca4f8",
     );
     let (part, build) = build.split_at(build.find("let Some(g) = g else {").unwrap());
     pin(
@@ -194,7 +194,7 @@ fn pipeline_keys() {
     pin(
         "mesh pipeline construction",
         [part],
-        "f842c0eac528353041ca37b4948e07350372bd2e812fd33735c28fe582133bd8",
+        "b1274e7c5d0c72029d923de43516e1d2012ac1e792988003ab4663caadc3a617",
     );
     pin(
         "mesh pipeline state",
@@ -258,7 +258,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "fc90ced893183207b50714edbf6514918cc0e2d2a83509dedcdf6e35e43ed4c2",
+        "8f09bd2a5a489ad1c8a412581c0d7dbcce279b9d7ef91e9540142baf36169c41",
     );
 }
 
@@ -325,28 +325,28 @@ fn shipped_replacements() {
     assert_eq!(
         expected.insert(
             "002e93a6cc2aa355.compute.dxil",
-            "4acb8c74c1ef58f8ac8c932005b8ff78b2d35c4418c2f721c3e4a527318206ff",
+            "3e9b750341d76581f9ebfb430fb30282c5b519378bde3c95389cc004c1d46b63",
         ),
         Some("29a9b3b7e9771f6f13161212b82cc83ec6afad7132f9e17a9f675b0e4d6799e3")
     );
     assert_eq!(
         expected.insert(
             "0e64f14fae060d04.compute.dxil",
-            "11a4b4eaf90f26e33d3834c4238827ab0f687c7b9e156a7c32878fdd6797abee",
+            "db2069033be1ccd3048ae4e3629eed8674feb1beb7e34cf1606452fc8ce94eb6",
         ),
         Some("a036d1497769df4aa1af18259cc45afaea24ea9f6331abd96c7150272bc164e7")
     );
     assert_eq!(
         expected.insert(
             "96ccb14ef981fd85.compute.dxil",
-            "05c6552e8122994dd100fdb4096ab1f2b83803082714a51203714f00a01ab2cf",
+            "b982afc0400d507f711917ecfcbe8121469fa5f9b5d755cd4748b35b6965ea8b",
         ),
         Some("d7c036663398cc2d890d7d87cb618006ae2762d3f50148b7dd0c4cc923721ba0")
     );
     assert_eq!(
         expected.insert(
             "dbdbf36298727135.compute.dxil",
-            "8d8bf3bafef3137e2828fbe93189c31f4daf16491ce48d1b25976f169ba18ee7",
+            "67f57682aa063257971f1a5258619bfc1714b22c47bea675e6a3d3c1c9397b4e",
         ),
         Some("0d7b22c15933e3129e7c94c99827ac9f7b6239e4e39bbfa8a007d493a5178862")
     );
@@ -479,7 +479,7 @@ b2af581eab02508304eabc62a4c6bec7fe66b8edcdeff373d18f0fc84768ebba  693d1d787d4a22
 3110bc3c3d0a6b2a78599f0fd0a476da24417e9f7ddd08ca7890d584210d67e1  693d1d787d4a22eb.compute.views
 d0305be8ead7c4813b31f897ba68a8594c5b0b6cc293130a592129c20d152b22  6d7fe7745ab9c6d8.compute.dxil
 0becc4dda929ecae4474756eab4eb6f1490df9c5512cf67afcd3956db236ac05  6d7fe7745ab9c6d8.compute.views
-d13c5620d3c2fcf21b903e8f0fff7253c2f7dfd8bf0160bf2c9c369579517bc7  6f225b641c5b0708.compute.dxil
+e5272dd3f50b797b16588a7bcce4ea8e4ff20028e520d0e7602bcbe7eaaedd26  6f225b641c5b0708.compute.dxil
 91efa433d6c6d4f8dfdc64f6d43cd6a56503f08f5541b543999d259eb94216af  7c1419b5888b6d38.compute.dxil
 c341207ffe65247deaa85313a78d1cf6e4488c2266a4f272d92c9baf75942cf5  7c649c422f6208e4.pixel.dxil
 61bd3a8fbd572d082781e20b4ed1093b86ae7437498a90fa2b0ea1354e81b639  7ec122fc9eedf367.compute.dxil
