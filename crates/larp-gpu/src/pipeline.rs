@@ -1051,7 +1051,7 @@ fn is_lens_flare(container: &[u8]) -> bool {
         b"VS_FlareMaskMultiStar_",
         b"PS_CalculateGhosts_",
     ];
-    container.len() <= 65_536 && NAMES.iter().any(|n| container.windows(n.len()).any(|w| w == *n))
+    container.len() <= 65_536 && NAMES.iter().any(|n| memchr::memmem::find(container, n).is_some())
 }
 
 /// The shader of `shaders` whose draws are skipped now: the lens flare's
@@ -1652,6 +1652,23 @@ mod lens_flare_tests {
             assert!(!is_lens_flare(name), "{}", String::from_utf8_lossy(name));
         }
         assert!(!is_lens_flare(&[b"PS_FlareMask_f6657ec3".as_slice(), &[0; 65_536]].concat()));
+    }
+
+    #[test]
+    fn a_name_is_found_at_either_end_of_a_container_up_to_64_kib() {
+        let name = b"PS_CalculateGhosts_";
+        for at in [0, 1, 4_093, 65_536 - name.len()] {
+            let mut container = vec![b'.'; 65_536];
+            container[at..at + name.len()].copy_from_slice(name);
+            assert!(is_lens_flare(&container), "{at}");
+            container[at + name.len() - 1] = b'.';
+            assert!(!is_lens_flare(&container), "{at}");
+        }
+        let mut past = vec![b'.'; 65_537];
+        past[..name.len()].copy_from_slice(name);
+        assert!(!is_lens_flare(&past));
+        assert!(!is_lens_flare(&name[..name.len() - 1]));
+        assert!(is_lens_flare(name));
     }
 
     #[test]

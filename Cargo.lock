@@ -288,6 +288,7 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "memchr",
  "smallvec",
  "tracing",
  "windows",
