@@ -966,7 +966,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.1", 1.1), c("1.15", 1.15), c("1.2", 1.2), c("1.25", 1.25), c("1.35", 1.35), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
@@ -1234,6 +1234,29 @@ mod tests {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
         assert!(SETTINGS.iter().all(|s| !s.ini_only()));
+    }
+
+    #[test]
+    fn object_detail_distance_has_steps_between_1_and_1_5() {
+        let def = SETTINGS.iter().find(|s| s.key == "lod_scale").unwrap();
+        let values: Vec<f64> = def.choices.iter().map(|c| c.value).collect();
+        // What was offered before, so a value already in a settings file still reads.
+        for old in [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0] {
+            assert!(values.contains(&old), "{old}");
+        }
+        // 1.5 costs much more than 1 on a fast card: the steps asked for between them.
+        for step in [1.1, 1.15, 1.2, 1.25, 1.35] {
+            assert!(values.contains(&step), "{step}");
+        }
+        // In order, as the menu steps through them, and further apart than the
+        // 1e-4 a value read back from the title or a file is matched within.
+        assert!(values.windows(2).all(|w| w[1] - w[0] > 1e-3), "{values:?}");
+        // Each is written as its own number, so the file's `lod_scale = 1.25` and the
+        // value the title holds (an f32) both find it.
+        for c in def.choices {
+            assert_eq!(c.text.parse::<f64>().ok(), Some(c.value), "{}", c.text);
+            assert!((f64::from(c.value as f32) - c.value).abs() < 1e-4, "{}", c.text);
+        }
     }
 
     #[test]
