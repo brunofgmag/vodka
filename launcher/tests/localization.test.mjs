@@ -69,10 +69,14 @@ test('Series S native mode matches supported DLSS output sizes', () => {
 test('DLSS preview follows the output resolution on both profiles', () => {
   for (const profile of ['series-s', 'series-x']) {
     for (const [mode, size] of Object.entries({
-      native: '1920×1080', 'ultra quality': '1472×832', quality: '1280×720',
-      balanced: '1120×624', performance: '960×544', 'ultra performance': '640×368',
+      native: '1920×1080', '85%': '1632×912', 'ultra quality': '1472×832', '72%': '1376×784',
+      quality: '1280×720', '62%': '1184×672', balanced: '1120×624', '54%': '1040×576',
+      performance: '960×544', '45%': '864×480', '42%': '800×448', '40%': '768×432',
+      '38%': '736×416', '35%': '672×384', 'ultra performance': '640×368',
     })) assert.equal(renderDimensions(profile, '1920x1080', mode, 'dlss', true), size)
   }
+  assert.equal(renderDimensions('series-x', 'default', '38%', 'dlss', true), '1456×816')
+  assert.equal(renderDimensions('series-x', 'default', '42%', 'dlss', true), '1616×912')
   assert.equal(renderDimensions('series-s', '3440x1440', 'balanced', 'dlss', true), '2000×832')
   assert.equal(renderDimensions('series-s', '3440x1440', 'native', 'dlss', true), '2288×960')
   assert.equal(renderDimensions('series-x', '3440x1440', 'native', 'dlss', true), '3440×1440')

@@ -124,7 +124,7 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
     if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push(t('try Frame Generation Off'))
     const requested = settingValue('upscaler_mode')
     const mode = requested === 'default' ? defaultUpscalerMode(state.config.launch.console) : requested
-    if (settingValue('upscaler') !== 'off' && ['native', 'ultra quality', 'quality'].includes(mode)) {
+    if (settingValue('upscaler') !== 'off' && ['native', '85%', 'ultra quality', '72%', 'quality'].includes(mode)) {
       tips.push(t('lower Upscaler Mode to Balanced or Performance'))
     }
     if (state.config.launch.console === 'series-x') {

@@ -1819,4 +1819,37 @@ mod tests {
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
     }
+
+    #[test]
+    fn upscaler_mode_round_trips_intermediate_percentage_choices_in_f10() {
+        use crate::settings::options;
+
+        let mut request = 0_u8;
+        larp_gpu::dlss::reset_hooked(&raw mut request as usize);
+        larp_gpu::dlss::render_thread_hooked();
+
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-upscaler-mode-{}.ini", std::process::id()));
+        let initial = "[picture]\nupscaler_mode = 38%\n; keep\n";
+        std::fs::write(&s.path, initial).unwrap();
+        s.file = file::File::parse(initial);
+        s.opts = options(&s.path, &s.file);
+        let idx = s.opts.iter().position(|o| o.def.target == Target::UpscalerScale).unwrap();
+        s.opts[idx].env = None;
+        assert!(on_page(&s, PICTURE_PAGE).contains(&idx));
+        assert_eq!(s.opts[idx].written(), Some(0.38));
+
+        let pick_42 = s.opts[idx].def.choices.iter().position(|c| c.text == "42%").unwrap();
+        change(&mut s, idx, Some(pick_42));
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("upscaler_mode = 42%"));
+        assert!(saved.contains("; keep"));
+        let mut reread = options(&s.path, &file::File::parse(&saved));
+        reread[idx].env = None;
+        assert_eq!(reread[idx].written(), Some(0.42));
+
+        change(&mut s, idx, None);
+        crate::settings::ours(Target::UpscalerScale, None);
+        std::fs::remove_file(s.path).unwrap();
+    }
 }

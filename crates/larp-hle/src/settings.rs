@@ -219,11 +219,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => parse_scale_env(&text, 0.33, 1.0),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -2093,5 +2089,20 @@ mod tests {
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
         assert_eq!(parse(def, "0.25"), Some(Some(3)));
+    }
+
+    #[test]
+    fn upscaler_mode_intermediate_percentages_parse_by_label_factor_and_env() {
+        let def = SETTINGS.iter().find(|setting| setting.target == Target::UpscalerScale).unwrap();
+        assert_eq!(def.key, "upscaler_mode");
+        for (label, factor) in [("85%", "0.85"), ("62%", "0.62"), ("42%", "0.42"), ("38%", "0.38"), ("35%", "0.35")] {
+            let pick = parse(def, label).unwrap().expect("percentage choice");
+            assert_eq!(def.choices[pick].text, label);
+            assert_eq!(parse(def, factor), Some(Some(pick)), "{factor}");
+            assert!((parse_scale_env(label, 0.33, 1.0).unwrap() - def.choices[pick].value).abs() < 1e-6);
+            assert!((parse_scale_env(factor, 0.33, 1.0).unwrap() - def.choices[pick].value).abs() < 1e-6);
+        }
+        assert_eq!(parse_scale_env("32%", 0.33, 1.0), None);
+        assert_eq!(parse_scale_env("105%", 0.33, 1.0), None);
     }
 }

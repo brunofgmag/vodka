@@ -567,10 +567,19 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
+            c("85%", 0.85),
             c("ultra quality", 0.77),
+            c("72%", 0.72),
             c("quality", 2.0 / 3.0),
+            c("62%", 0.62),
             c("balanced", 0.58),
+            c("54%", 0.54),
             c("performance", 0.5),
+            c("45%", 0.45),
+            c("42%", 0.42),
+            c("40%", 0.40),
+            c("38%", 0.38),
+            c("35%", 0.35),
             c("ultra performance", 1.0 / 3.0),
         ],
         when: When::Reset,
@@ -1092,6 +1101,20 @@ mod tests {
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
         assert!(mode.choices.iter().any(|c| c.text == "performance" && c.value == 0.5));
+        for (text, scale) in [
+            ("85%", 0.85),
+            ("72%", 0.72),
+            ("62%", 0.62),
+            ("54%", 0.54),
+            ("45%", 0.45),
+            ("42%", 0.42),
+            ("40%", 0.40),
+            ("38%", 0.38),
+            ("35%", 0.35),
+        ] {
+            assert!(mode.choices.iter().any(|c| c.text == text && c.value == scale), "{text}");
+        }
+        assert!(mode.choices.windows(2).all(|pair| pair[0].value > pair[1].value));
     }
 
     #[test]

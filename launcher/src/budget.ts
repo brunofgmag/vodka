@@ -72,7 +72,9 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     add('frame_warp', 'Reflex 2 Frame Warp', 25, 'experimental')
   }
   if (dlss) add('upscaler_mode', 'Upscaler mode',
-    effective === 'quality' ? 15 : effective === 'ultra quality' ? 30 : effective === 'native' ? 45 : 0, 'feature')
+    effective === 'quality' || effective === '72%' ? 15
+      : effective === 'ultra quality' || effective === '85%' ? 30
+        : effective === 'native' ? 45 : 0, 'feature')
 
   const total = Math.round((hw?.vramBytes ?? 0) * 100 / 2 ** 30)
   const budget = Math.round(total * 88 / 100)

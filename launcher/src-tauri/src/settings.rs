@@ -414,11 +414,18 @@ mod tests {
 
     #[test]
     fn upscaler_mode_native_loads_by_text_and_number() {
-        for line in ["upscaler_mode = native\r\n", "upscaler_mode = 1.0\r\n"] {
+        for (line, expected) in [
+            ("upscaler_mode = native\r\n", "native"),
+            ("upscaler_mode = 1.0\r\n", "native"),
+            ("upscaler_mode = 38%\r\n", "38%"),
+            ("upscaler_mode = 0.38\r\n", "38%"),
+            ("upscaler_mode = 42%\r\n", "42%"),
+            ("upscaler_mode = 0.42\r\n", "42%"),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let text = format!("[picture]\r\n{line}");
             atomic_write(&path(temp.path()), text.as_bytes()).unwrap();
-            assert_eq!(load(temp.path()).unwrap()["upscaler_mode"], "native", "{line}");
+            assert_eq!(load(temp.path()).unwrap()["upscaler_mode"], expected, "{line}");
         }
     }
 

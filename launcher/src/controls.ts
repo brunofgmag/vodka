@@ -790,8 +790,10 @@ export function allowsNative(profile: string, resolution: string, upscaler: stri
 }
 
 const renderScales = new Map([
-  ['native', 1], ['ultra quality', 0.77], ['quality', 2 / 3],
-  ['balanced', 0.58], ['performance', 0.5], ['ultra performance', 1 / 3],
+  ['native', 1], ['85%', 0.85], ['ultra quality', 0.77], ['72%', 0.72],
+  ['quality', 2 / 3], ['62%', 0.62], ['balanced', 0.58], ['54%', 0.54], ['performance', 0.5],
+  ['45%', 0.45], ['42%', 0.42], ['40%', 0.4], ['38%', 0.38], ['35%', 0.35],
+  ['ultra performance', 1 / 3],
 ])
 
 export function defaultUpscalerMode(profile: string): string {

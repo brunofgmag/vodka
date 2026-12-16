@@ -287,14 +287,33 @@ pub fn status() -> String {
         taken if taken != NOT_TAKEN && native_fallback(taken) => {
             said.push("Series S native mode unavailable. Using Quality.".to_owned());
         }
-        taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-            DLSS => said.push("DLSS answers.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
-            XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
-            _ => {}
-        },
+        taken => {
+            let sizes = if said.is_empty() {
+                format_active_sizes(dispatch_sizes())
+            } else {
+                String::new()
+            };
+            match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
+                DLSS => said.push(format!("DLSS answers{sizes}.")),
+                FSR => said.push(crate::fsr::version().map_or_else(
+                    || format!("FSR answers{sizes}."),
+                    |v| format!("FSR {v} answers{sizes}."),
+                )),
+                XESS => said.push(crate::xess::version().map_or_else(
+                    || format!("XeSS answers{sizes}."),
+                    |v| format!("XeSS {v} answers{sizes}."),
+                )),
+                _ => {}
+            }
+        }
     }
     said.join(" ")
+}
+
+fn format_active_sizes(sizes: Option<[u32; 4]>) -> String {
+    sizes
+        .map(|[rw, rh, uw, uh]| format!(" ({rw}x{rh} -> {uw}x{uh})"))
+        .unwrap_or_default()
 }
 
 /// What the title is answered with: at its first question what is asked,
@@ -2534,13 +2553,17 @@ mod tests {
         assert_eq!(scaled_size(2560, 1440, 0.58, DLSS), (1488, 832));
         assert_eq!(scaled_size(3440, 1440, 0.6003, DLSS), (2064, 864));
         for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
-            for scale in [0.77, QUALITY, 0.58, 0.5, 1.0 / 3.0] {
+            for scale in [0.85, 0.77, 0.72, QUALITY, 0.62, 0.58, 0.54, 0.5, 0.45, 0.42, 0.40, 0.38, 0.35, 1.0 / 3.0] {
                 let (w, h) = scaled_size(width, height, scale, DLSS);
                 assert_eq!((w % 16, h % 16), (0, 0));
                 assert!(w <= width && h <= height);
             }
             assert_eq!(scaled_size(width, height, 1.0, DLSS), (width, height));
         }
+        assert_eq!(scaled_size(3840, 2160, 0.38, DLSS), (1456, 816));
+        assert_eq!(scaled_size(3840, 2160, 0.42, DLSS), (1616, 912));
+        assert_eq!(super::format_active_sizes(None), "");
+        assert_eq!(super::format_active_sizes(Some([1456, 816, 3840, 2160])), " (1456x816 -> 3840x2160)");
     }
 
     #[test]
@@ -2831,7 +2854,23 @@ mod tests {
     /// widths, gives that mode's perf-quality value.
     #[test]
     fn perf_quality_by_mode_on_the_grid() {
-        let modes = [(1.0, 5), (0.77, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
+        let modes = [
+            (1.0, 5),
+            (0.85, 2),
+            (0.77, 2),
+            (0.72, 2),
+            (2.0 / 3.0, 2),
+            (0.62, 1),
+            (0.58, 1),
+            (0.54, 0),
+            (0.5, 0),
+            (0.45, 3),
+            (0.42, 3),
+            (0.40, 3),
+            (0.38, 3),
+            (0.35, 3),
+            (1.0 / 3.0, 3),
+        ];
         for output in [1280, 1920, 2560, 3440, 3840] {
             for (scale, expected) in modes {
                 let lines = (f64::from(output) * scale / 16.0 + 0.5).floor() as i32;
