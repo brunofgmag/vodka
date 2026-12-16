@@ -1305,6 +1305,9 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+pub(crate) mod mirror;
+
+pub use mirror::install_mirror_resolve;
 
 pub use host::compiler_guard::with_offline_shader;
 

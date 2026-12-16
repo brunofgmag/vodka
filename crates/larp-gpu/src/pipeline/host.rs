@@ -652,6 +652,8 @@ pub(crate) fn table_srv_range_flags(
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// Per-pipeline companion for the mirror PS; never in the shared plan.
+    pub(crate) mirror_current: Option<ID3D12PipelineState>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -779,6 +781,7 @@ impl Plan {
             })
             .collect();
         Plan {
+            mirror_current: None,
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -1929,6 +1932,33 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        // The null-weights variant shares the root signature and fixed state.
+        // It must never take the original PSO's blob key or its manifest slot.
+        if !depth_bounds && desc.NumRenderTargets == 1
+            && desc.RTVFormats[0] == DXGI_FORMAT_R11G11B10_FLOAT
+            && let Some(ps) = bound.last_mut()
+            && let Some(bytes) = super::mirror::bytecode(ps)
+        {
+            desc.PS = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            // SAFETY: same live description used above, with a static PS instead.
+            let current = unsafe {
+                compiler_guard::create(PipelineDesc::Graphics(&host.device, &desc), "mirror-current", "compile")
+            };
+            match current {
+                Ok(current) => {
+                    // The normal plan is shared by a shader across PSOs. Only
+                    // this pipeline gets a private copy with its companion PSO.
+                    ps.plan = Arc::new(Plan {
+                        mirror_current: Some(current),
+                        ..Plan::of(ps.translated())
+                    });
+                }
+                Err(error) => tracing::warn!(%error, "mirror current-frame PSO unavailable; retaining temporal resolve"),
+            }
+        }
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
