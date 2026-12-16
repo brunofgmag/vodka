@@ -2332,8 +2332,7 @@ impl Module {
         }
         let noted = std::mem::take(&mut self.class_products);
         let mut strict = self.strict_fp_insts();
-        let inputs = self.class_inputs.clone();
-        self.backward_cone(&inputs, &mut strict);
+        self.backward_cone(&self.class_inputs, &mut strict);
         let mut repl = vec![None; self.insts.len()];
         let mut changed = false;
         for i in noted {
@@ -7304,6 +7303,9 @@ impl Module {
     }
 
     fn rewrite_values(&mut self, repl: &[Option<V>]) {
+        for input in &mut self.class_inputs {
+            *input = resolve(repl, *input);
+        }
         // Everything that read a replaced value reads its replacement
         // (joins read values from blocks walked after them).
         for blk in &mut self.blocks {
@@ -10243,6 +10245,8 @@ impl Module {
                 }
             }
         }
+        // A later cleanup must respect the class checks used by relax_class_products.
+        self.backward_cone(&self.class_inputs, &mut protected);
         self.backward_cone(&seeds, &mut protected);
 
         let mut rsqrt_changed = false;
@@ -13562,6 +13566,58 @@ impl Module {
 mod tests {
     use super::*;
     use crate::emit::shader::Shader;
+
+    #[test]
+    fn class_input_follows_chained_replacements() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i = m.int(32);
+        let ptr = m.global("xi", i, 3);
+        let original = m.load(b, ptr);
+        let middle = m.load(b, ptr);
+        let replacement = m.load(b, ptr);
+        m.note_class_input(original);
+        let V::Inst(src) = original else { unreachable!() };
+        let V::Inst(mid) = middle else { unreachable!() };
+        let mut repl = vec![None; m.insts.len()];
+        repl[src as usize] = Some(middle);
+        repl[mid as usize] = Some(replacement);
+        m.rewrite_values(&repl);
+        assert!(m.class_inputs.as_slice() == [replacement]);
+    }
+
+    #[test]
+    fn class_product_keeps_zero_guard_only_when_class_reads_it() {
+        for observed in [true, false] {
+            let mut m = Module::default();
+            let b = m.new_block();
+            let f = m.float();
+            let i = m.int(32);
+            let ptr = m.global("xi", i, 3);
+            let x = m.load(b, ptr);
+            let a = m.cast(b, Cast::UiToFp, x, f);
+            let neg = m.f32((-1.0f32).to_bits());
+            let zero = m.f32(0);
+            let product = m.bin(b, Bin::Mul, a, neg);
+            let check = m.cmp(b, pred::OEQ, a, zero);
+            let guarded = m.select(b, check, zero, product);
+            m.note_class_product(guarded);
+            // The sign bit of zero is observable through the bitcast.
+            let input = m.cast(b, Cast::Bitcast, guarded, i);
+            if observed {
+                m.note_class_input(input);
+            }
+            let sign = m.i32(0x8000_0000);
+            let is_neg_zero = m.cmp(b, pred::EQ, input, sign);
+            let result = m.select(b, is_neg_zero, sign, x);
+            m.store(b, ptr, result);
+            m.terminate(b, Term::Ret);
+            m.set_fast_fp(true);
+            m.optimise(ALL);
+            let V::Inst(id) = guarded else { unreachable!() };
+            assert_eq!(m.blocks[b].body.contains(&id), observed);
+        }
+    }
 
     fn instruction(m: &Module, v: V) -> &Op {
         let V::Inst(i) = v else {
