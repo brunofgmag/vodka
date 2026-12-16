@@ -3,6 +3,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::io::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
@@ -133,13 +135,63 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// XAppCaptureTakeScreenshotResult from XAppCapture.h.
+#[repr(C)]
+struct ScreenshotResult {
+    local_id: [u8; 250],
+    available_formats: u16,
+}
+
+const _: () = assert!(size_of::<ScreenshotResult>() == 252);
+const _: () = assert!(std::mem::offset_of!(ScreenshotResult, local_id) == 0);
+const _: () = assert!(std::mem::offset_of!(ScreenshotResult, available_formats) == 250);
+
+impl ScreenshotResult {
+    fn sdr(id: &str) -> Option<Self> {
+        const SDR: u16 = 1;
+        let mut result = Self { local_id: [0; 250], available_formats: SDR };
+        if id.len() >= result.local_id.len() {
+            return None;
+        }
+        result.local_id[..id.len()].copy_from_slice(id.as_bytes());
+        Some(result)
+    }
+}
+
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut ScreenshotResult) -> HRESULT {
+    use windows_sys::Win32::Foundation::E_FAIL;
+
+    if result.is_null() {
+        return super::xasync::E_INVALIDARG;
+    }
+    match save_screenshot() {
+        Ok(id) => ScreenshotResult::sdr(&id).map_or(E_FAIL, |value| put(result, value)),
+        Err(e) => {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::warn!(error = %e, "screenshot: PNG not saved, check the data directory and try again in photo mode (said once)"));
+            E_FAIL
+        }
+    }
+}
+
+fn save_screenshot() -> Result<String, Box<dyn std::error::Error>> {
+    let folder = larp_core::config::Config::load()?.data_subdir("screenshots")?;
+    let (id, png) = larp_gpu::capture::photo::capture_png()?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let local_id = format!("photo-{timestamp}-{}-{id}", std::process::id());
+    let path = folder.join(format!("{local_id}.png"));
+    larp_core::policy::ensure_outside_repo(&path)?;
+    let mut file = std::fs::File::create_new(&path)?;
+    if let Err(error) = file.write_all(&png) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(error.into());
+    }
+    tracing::info!(%local_id, "screenshot: saved PNG in the data directory's screenshots folder");
+    Ok(local_id)
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
