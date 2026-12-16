@@ -282,7 +282,11 @@ impl Bools {
         self.mk(v, Bool::FALSE, Bool::TRUE)
     }
 
-    fn grow_buckets(&mut self) {
+    fn grow_buckets(&mut self) -> bool {
+        // Reserve before clearing: a failed allocation must leave a usable table.
+        if self.buckets.try_reserve_exact(self.buckets.len()).is_err() {
+            return false;
+        }
         let new_len = self.buckets.len() * 2;
         self.buckets.clear();
         self.buckets.resize(new_len, u32::MAX);
@@ -295,32 +299,51 @@ impl Bools {
         }
         if self.ite_cache.len() < ITE_MAX_LEN && self.nodes.len() > self.ite_cache.len() / 2 {
             let new_ite = (self.ite_cache.len() * 2).min(ITE_MAX_LEN);
-            self.ite_cache.clear();
-            self.ite_cache.resize(new_ite, ITE_EMPTY);
+            // The memo is optional. Retain the old cache under memory pressure.
+            if self.ite_cache.try_reserve_exact(new_ite - self.ite_cache.len()).is_ok() {
+                self.ite_cache.clear();
+                self.ite_cache.resize(new_ite, ITE_EMPTY);
+            }
         }
+        true
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         if lo == hi {
             return lo;
         }
         let h = hash_node(v, lo, hi);
         let mask = self.buckets.len() - 1;
         let mut cur = self.buckets[h & mask];
+        // Both insertion and rehashing prepend nodes in increasing ID order.
+        // Every link must therefore point strictly backwards. Reject invalid
+        // heads and cycles through the same failure path as the node limit.
+        let mut upper = self.nodes.len();
         while cur != u32::MAX {
-            let entry = self.nodes[cur as usize];
+            let idx = cur as usize;
+            if idx < 2 || idx >= upper || idx >= self.next.len() {
+                self.overflow = true;
+                return Bool::FALSE;
+            }
+            upper = idx;
+            let entry = self.nodes[idx];
             if entry.0 == v && entry.1 == lo && entry.2 == hi {
                 return Bool(cur);
             }
-            cur = self.next[cur as usize];
+            cur = self.next[idx];
         }
-        if self.nodes.len() >= MAX_NODES {
-            // The caller fails once it sees `overflow`.
+        // Allocate both parallel arrays before appending to either of them.
+        if self.nodes.len() >= MAX_NODES
+            || self.nodes.len() != self.next.len()
+            || self.nodes.try_reserve(1).is_err()
+            || self.next.try_reserve(1).is_err()
+            || (self.nodes.len() > self.buckets.len() && !self.grow_buckets())
+        {
             self.overflow = true;
             return Bool::FALSE;
-        }
-        if self.nodes.len() > self.buckets.len() {
-            self.grow_buckets();
         }
         let idx = self.nodes.len() as u32;
         let b = h & (self.buckets.len() - 1);
@@ -339,6 +362,9 @@ impl Bools {
     }
 
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        if self.overflow {
+            return Bool::FALSE;
+        }
         if f == Bool::TRUE || g == h {
             return g;
         }
@@ -1888,5 +1914,47 @@ mod worker_unwind {
 
         fail_translation();
         assert!(LIVE_QUADS.get());
+    }
+}
+
+#[cfg(test)]
+mod bucket_tests {
+    use super::{Bool, Bools, hash_node};
+
+    #[test]
+    fn invalid_head_fails_until_reset() {
+        let mut b = Bools::new();
+        let slot = hash_node(0, Bool::FALSE, Bool::TRUE) & (b.buckets.len() - 1);
+        b.buckets[slot] = 4_026_531_839;
+        assert_eq!(b.mk(0, Bool::FALSE, Bool::TRUE), Bool::FALSE);
+        assert!(b.overflowed());
+        assert_eq!(b.nodes.len(), 2);
+        b.clear();
+        assert_eq!(b.mk(0, Bool::FALSE, Bool::TRUE), Bool(2));
+        assert!(!b.overflowed());
+    }
+
+    #[test]
+    fn cyclic_chain_does_not_spin() {
+        let mut b = Bools::new();
+        let id = b.mk(0, Bool::FALSE, Bool::TRUE);
+        let slot = hash_node(1, Bool::FALSE, Bool::TRUE) & (b.buckets.len() - 1);
+        b.buckets[slot] = id.0;
+        b.next[id.0 as usize] = id.0;
+        assert_eq!(b.mk(1, Bool::FALSE, Bool::TRUE), Bool::FALSE);
+        assert!(b.overflowed());
+    }
+
+    #[test]
+    fn rehash_preserves_interned_nodes() {
+        let mut b = Bools::new();
+        for v in 0..4096 {
+            assert_eq!(b.mk(v, Bool::FALSE, Bool::TRUE), Bool(v + 2));
+        }
+        for v in (0..4096).rev() {
+            assert_eq!(b.mk(v, Bool::FALSE, Bool::TRUE), Bool(v + 2));
+        }
+        assert!(!b.overflowed());
+        assert_eq!(b.nodes.len(), 4098);
     }
 }
