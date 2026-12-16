@@ -546,12 +546,28 @@ struct CopySpan {
 fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<CopySpan> {
     let mut starts = Vec::with_capacity(places.len());
     starts.extend(places.enumerate().filter_map(|(index, (buffer, at, len))| {
-        (len != 0).then_some((buffer, at, index, at + len))
+        let end = at.checked_add(len)?;
+        (len != 0).then_some((buffer, at, index, end))
     }));
     starts.sort_unstable();
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
     let mut active = std::collections::BinaryHeap::new();
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        // Sorting can expose disjoint writes that arrived out of order.
+        // Stop before the first pair that needs last-writer resolution.
+        let prefix = buffer
+            .windows(2)
+            .position(|pair| pair[0].3 > pair[1].1)
+            .unwrap_or(buffer.len());
+        let (disjoint, buffer) = buffer.split_at(prefix);
+        spans.extend(
+            disjoint
+                .iter()
+                .map(|&(_, from, copy, to)| CopySpan { copy, from, to }),
+        );
+        if buffer.is_empty() {
+            continue;
+        }
         let mut next = buffer.iter().peekable();
         let mut at = buffer[0].1;
         loop {
@@ -643,6 +659,50 @@ mod copy_span_tests {
             sends += 1;
         });
         assert_eq!((opens.get(), sends), (2, 2));
+    }
+
+    #[test]
+    fn overflowing_ranges_do_not_hide_valid_uploads_at_the_end_of_a_buffer() {
+        let uploads = [(0, u64::MAX - 8, 8), (0, u64::MAX - 4, 5), (1, u64::MAX, 1)];
+        let spans = copy_spans(uploads.into_iter());
+        assert_eq!(spans.len(), 1);
+        let span = spans[0];
+        assert_eq!((span.copy, span.from, span.to), (0, u64::MAX - 8, u64::MAX));
+    }
+
+    #[test]
+    fn disjoint_prefix_stops_before_the_first_overwrite_per_buffer() {
+        // The first buffer has adjacent writes, a gap and a nested overwrite.
+        // The second arrives in reverse order. The third overlaps at once.
+        let uploads = [
+            (1, 8, 4),
+            (0, 4, 2),
+            (0, 10, 10),
+            (1, 0, 8),
+            (0, 0, 4),
+            (0, 14, 2),
+            (0, 4, 0),
+            (2, 0, 4),
+            (2, 0, 2),
+        ];
+        let spans: Vec<_> = copy_spans(uploads.into_iter())
+            .into_iter()
+            .map(|span| (span.copy, span.from, span.to))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (4, 0, 4),
+                (1, 4, 6),
+                (2, 10, 14),
+                (5, 14, 16),
+                (2, 16, 20),
+                (3, 0, 8),
+                (0, 8, 12),
+                (8, 0, 2),
+                (7, 2, 4),
+            ]
+        );
     }
 
     #[test]
