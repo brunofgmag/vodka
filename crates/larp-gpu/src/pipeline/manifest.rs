@@ -154,6 +154,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Where some render targets' memory comes from (larpcity/larp#3285, `placedrt`): a
+    // texture is made with the same description either way, so no
+    // pipeline's description or translation follows from it.
+    "LARP_COMMITTED_RT_PLACED_TEST",
     "LARP_SUBMIT_AHEAD",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
@@ -978,7 +982,8 @@ mod tests {
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
-            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
+            "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_COMMITTED_RT_PLACED_TEST",
+            "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
             "LARP_TITLE_PRIORITY_MAX", "LARP_CORES", "LARP_AUDIO_CORES", "LARP_AUDIO_LOGICAL_CAP",
             "LARP_AUDIO_MMCSS", "LARP_AUDIO_TIMING",
             "LARP_MIXER_CADENCE", "LARP_PIPELINE_RECOVERY", "LARP_RAIN_FIX",
