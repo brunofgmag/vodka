@@ -163,6 +163,21 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
+    // Machine scalar destinations stay below [`PARKED`]. `v_readlane_b32` and
+    // `v_readfirstlane_b32` decode an 8-bit destination field, so a damaged
+    // word can name a code the unspill tables cannot hold.
+    for inst in &list {
+        let scalar = match inst.fields(wave64) {
+            Fields::Valu(v) => v.dst,
+            _ => None,
+        };
+        if let Some(Operand::Scalar { code, dwords }) = scalar
+            && (code >= PARKED
+                || u16::from(code) + u16::from(dwords) > u16::from(PARKED))
+        {
+            return Err(isa(inst.offset, "scalar destination outside the machine's registers"));
+        }
+    }
 
     let mut flows = Vec::with_capacity(list.len());
     let mut leaders = vec![0];

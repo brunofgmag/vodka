@@ -434,3 +434,16 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
 }
+
+#[test]
+fn a_scalar_destination_past_the_machine_codes_is_an_error() {
+    // v_readlane_b32 s200, v0, 0: the 8-bit destination names a code that is
+    // not an SGPR. It used to index the unspill table out of bounds.
+    let words = [0xD760_00C8u32, 0, S_ENDPGM];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let error = build(&code, true, 16).expect_err("malformed scalar destination");
+    assert!(
+        matches!(error, crate::ShaderError::Isa { offset: 0, .. }),
+        "{error}"
+    );
+}
