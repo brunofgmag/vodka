@@ -150,6 +150,14 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+#[cfg(test)]
+pub(crate) fn test_sampler_heap(start: u64) -> Box<Heap> {
+    let mut heap = test_view_heap();
+    heap.desc.kind = SAMPLERS;
+    heap.start = start;
+    heap
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
