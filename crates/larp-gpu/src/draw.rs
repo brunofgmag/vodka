@@ -676,7 +676,9 @@ pub(crate) struct State {
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
-    own_cache_list: u64,
+    /// `(list_id, refresh_epoch, stage_seq, objects_emptied, stage_moved)` for
+    /// `own_table_cache` and `byte_views`.
+    own_cache_key: (u64, u64, u64, u64, u64),
     own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
@@ -2122,7 +2124,7 @@ impl State {
         self.singles = SingleSlots::default();
         self.list_views.clear();
         self.byte_views.clear();
-        self.own_cache_list = 0;
+        self.own_cache_key = Default::default();
         self.own_table_cache.clear();
         self.cbv_cache_key = Default::default();
         self.cbv_gpu_cache.clear();
@@ -4291,7 +4293,7 @@ impl State {
             singles,
             list_views,
             byte_views,
-            own_cache_list,
+            own_cache_key,
             own_table_cache,
             last_list_view,
             place_slab,
@@ -4394,7 +4396,7 @@ impl State {
         *singles = SingleSlots::default();
         list_views.reuse();
         byte_views.reuse();
-        *own_cache_list = 0;
+        *own_cache_key = Default::default();
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
         place_slab.clear();
@@ -5004,13 +5006,41 @@ impl State {
     /// setup cost.
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
+        self.invalidate_replay_caches();
+        self.mark_replay_needed(false);
+    }
+
+    /// Invalidates per-`HostList` scratch, hold, and lookup caches when a title
+    /// command list is cut onto a new `HostList` (`State::replay`).
+    /// Keeps the heap-scoped `null_constants` slot (`chunk == 0`) in
+    /// `list_views`, as well as dynamic descriptor allocations and `held`
+    /// resources which travel with `State` until the final part finishes.
+    fn invalidate_replay_caches(&mut self) {
         self.part += 1;
         self.place_slab.clear();
+        self.list_views.retain(|&(_, chunk), _| chunk == 0);
+        self.last_list_view = (0, 0, 0);
+        self.byte_views.clear();
+        self.own_cache_key = Default::default();
+        self.own_table_cache.clear();
+        self.fed_held = (0, 0);
+        self.cbv_cache_key = Default::default();
+        self.cbv_gpu_cache.clear();
+        self.const_raw_srv.clear();
+        self.srv_cache_key = Default::default();
+        self.srv_gpu_cache.clear();
+        self.fed_srv_pad_cache.clear();
+        self.srv_pad_gpu_key = Default::default();
+        self.srv_pad_gpu_cache.clear();
+        self.fed_pad_gpu_cache.clear();
+        self.fed_table_srv_cache.clear();
+        self.table_srv_cache_key = Default::default();
+        self.table_srv_slot_cache.clear();
+        self.placeholder_slots.clear();
         self.promoted_stage_cache.invalidate();
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
-        self.mark_replay_needed(false);
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -5647,7 +5677,8 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                self.table_lists(list, t, plan, compute, list_ctx, &mut made)
+                let (refresh_key, _, stage_seq) = hoisted_epochs.unwrap();
+                self.table_lists(list, t, plan, compute, list_ctx, (refresh_key, stage_seq), &mut made)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -7924,6 +7955,19 @@ impl State {
         if changed {
             self.table_srv_cache_key = key;
             self.table_srv_slot_cache.clear();
+            self.fed_table_srv_cache.clear();
+        }
+    }
+
+    /// Scopes `own_table_cache` and `byte_views` to the current `HostList` and
+    /// refresh/staging/object epochs so cut lists and post-write/object-clear
+    /// draws never skip `readable()` or reuse stale descriptor slots.
+    fn prepare_own_and_byte_caches(&mut self, refresh: (u64, u64), seq: u64, moved: u64) {
+        let key = (refresh.0, refresh.1, seq, self.seen.objects_emptied, moved);
+        if self.own_cache_key != key {
+            self.own_cache_key = key;
+            self.own_table_cache.clear();
+            self.byte_views.clear();
         }
     }
 
@@ -8963,6 +9007,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        epochs: ((u64, u64), u64),
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -8970,7 +9015,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch)
+            state.stage_lists(list, t, plan, compute, list_ctx, epochs, made, scratch)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -9015,6 +9060,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        epochs: ((u64, u64), u64),
         made: &mut Vec<(u8, u32)>,
         scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -9038,6 +9084,7 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        self.prepare_own_and_byte_caches(epochs.0, epochs.1, now.moved);
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -9110,10 +9157,6 @@ impl State {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
-            if self.own_cache_list != list_id {
-                self.own_cache_list = list_id;
-                self.own_table_cache.clear();
-            }
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
@@ -14070,6 +14113,116 @@ mod promoted_stage_cache_tests {
         assert_eq!(state.table_srv_slot_cache[&HELD_KEY].slot, 11);
         assert_eq!(holds, [9, 10, 11]);
         assert_eq!(state.singles.remaining, 12..15);
+    }
+
+    #[test]
+    fn fed_table_srv_cache_expires_on_list_or_epoch_change() {
+        let mut state = State::default();
+        let fed_key = (7usize, 0x1000u64, 64u32);
+        state.prepare_table_srv_cache((12, 4), 2, 1);
+        state.fed_table_srv_cache.insert(fed_key, (9, 0));
+
+        // Same key retains entry.
+        state.prepare_table_srv_cache((12, 4), 2, 1);
+        assert_eq!(state.fed_table_srv_cache.get(&fed_key), Some(&(9, 0)));
+
+        // Refresh epoch bump clears fed_table_srv_cache.
+        state.prepare_table_srv_cache((12, 5), 2, 1);
+        assert!(state.fed_table_srv_cache.is_empty());
+
+        // HostList id change (cut list) clears fed_table_srv_cache so the new list re-holds the copy.
+        state.fed_table_srv_cache.insert(fed_key, (10, 4));
+        state.prepare_table_srv_cache((13, 5), 2, 1);
+        assert!(state.fed_table_srv_cache.is_empty());
+
+        // Objects-emptied bump clears fed_table_srv_cache.
+        state.fed_table_srv_cache.insert(fed_key, (11, 0));
+        state.seen.objects_emptied += 1;
+        state.prepare_table_srv_cache((13, 5), 2, 1);
+        assert!(state.fed_table_srv_cache.is_empty());
+    }
+
+    #[test]
+    fn own_and_byte_view_caches_expire_on_list_or_epoch_change() {
+        let mut state = State::default();
+        let byte_key = (7usize, [1, 2, 3, 4], 0u8);
+        let own_key = (0xBEEFusize, 64u64, 0xCAFEusize);
+
+        state.prepare_own_and_byte_caches((10, 1), 3, 5);
+        state.byte_views.insert(byte_key, 20);
+        state.own_table_cache.insert(own_key, (0xBEEF, 128, 8));
+
+        // Same epochs keep both caches warm.
+        state.prepare_own_and_byte_caches((10, 1), 3, 5);
+        assert_eq!(state.byte_views.get(&byte_key), Some(&20));
+        assert_eq!(state.own_table_cache.get(&own_key), Some(&(0xBEEF, 128, 8)));
+
+        // Refresh epoch bump (e.g., barrier/UAV write on same list) clears both.
+        state.prepare_own_and_byte_caches((10, 2), 3, 5);
+        assert!(state.byte_views.is_empty());
+        assert!(state.own_table_cache.is_empty());
+
+        // Cut list (new HostList id) clears both so readable() runs on the new list.
+        state.byte_views.insert(byte_key, 21);
+        state.own_table_cache.insert(own_key, (0xBEEF, 192, 8));
+        state.prepare_own_and_byte_caches((11, 2), 3, 5);
+        assert!(state.byte_views.is_empty());
+        assert!(state.own_table_cache.is_empty());
+
+        // Stage seq, objects_emptied, and stage moved each invalidate both.
+        for mutate in [
+            |s: &mut State| s.prepare_own_and_byte_caches((11, 2), 4, 5),
+            |s: &mut State| {
+                s.seen.objects_emptied += 1;
+                s.prepare_own_and_byte_caches((11, 2), 4, 5);
+            },
+            |s: &mut State| s.prepare_own_and_byte_caches((11, 2), 4, 6),
+        ] {
+            state.byte_views.insert(byte_key, 22);
+            state.own_table_cache.insert(own_key, (0xBEEF, 256, 8));
+            mutate(&mut state);
+            assert!(state.byte_views.is_empty());
+            assert!(state.own_table_cache.is_empty());
+        }
+    }
+
+    #[test]
+    fn replay_clears_per_list_scratch_and_view_caches_but_keeps_null_constants() {
+        let mut state = State::default();
+        let heap_key = 7usize;
+        // chunk 0 is the heap-scoped null_constants slot; non-zero chunks belong to Part 1's scratch.
+        state.list_views.insert((heap_key, 0), 3);
+        state.list_views.insert((heap_key, 0xDEAD), 42);
+        state.last_list_view = (heap_key, 0xDEAD, 42);
+        state.byte_views.insert((heap_key, [9; 4], 0), 12);
+        state.own_table_cache.insert((0xDEAD, 0, 1), (0xDEAD, 64, 4));
+        state.fed_table_srv_cache.insert((heap_key, 0x2000, 32), (13, 0));
+        state.table_srv_slot_cache.insert((heap_key, 1, 2, 3), PromotedTableSlot::buffer(14, 0));
+        state.cbv_gpu_cache.insert((0x3000, 16), 0x9000);
+        state.const_raw_srv.insert((heap_key, 0x3000, 16), 15);
+        state.srv_gpu_cache.insert((1, 2, 16), (0xA000, 0));
+        state.fed_srv_pad_cache.insert((0x4000, 4, 16), 0xB000);
+        state.srv_pad_gpu_cache.insert((1, 2, 16), (0xC000, 0));
+        state.fed_pad_gpu_cache.insert((0x4000, 4, 16), 0xD000);
+        state.fed_held = (99, 0x5555);
+
+        state.invalidate_replay_caches();
+
+        assert_eq!(state.part, 1);
+        assert_eq!(state.list_views.get(&(heap_key, 0)), Some(&3));
+        assert!(!state.list_views.contains_key(&(heap_key, 0xDEAD)));
+        assert_eq!(state.last_list_view, (0, 0, 0));
+        assert!(state.byte_views.is_empty());
+        assert!(state.own_table_cache.is_empty());
+        assert!(state.fed_table_srv_cache.is_empty());
+        assert!(state.table_srv_slot_cache.is_empty());
+        assert!(state.cbv_gpu_cache.is_empty());
+        assert!(state.const_raw_srv.is_empty());
+        assert!(state.srv_gpu_cache.is_empty());
+        assert!(state.fed_srv_pad_cache.is_empty());
+        assert!(state.srv_pad_gpu_cache.is_empty());
+        assert!(state.fed_pad_gpu_cache.is_empty());
+        assert_eq!(state.fed_held, (0, 0));
     }
 
     #[test]
