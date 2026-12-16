@@ -93,12 +93,6 @@ pub(super) fn scale_encoded(mut effect: [u8; 11], intensity: Intensity) -> [u8; 
     effect
 }
 
-/// `effect` unless it makes the trigger vibrate (`0x26`): resistance (`0x21`,
-/// `0x25`) is not vibration.
-pub(super) fn without_vibration(effect: [u8; 11]) -> [u8; 11] {
-    if effect[0] == 0x26 { [0; 11] } else { effect }
-}
-
 /// A trigger effect, as the title describes it (the PS5 build's modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trigger {
