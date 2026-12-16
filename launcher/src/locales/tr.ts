@@ -465,6 +465,8 @@ export default {
   "Close window": "Pencereyi kapat",
   "Color Presets": "Hazır renkler",
   "Color Theme": "Renk teması",
+  "Colour filter": "Renk filtresi",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "Görüntüdeki sarı tonu azaltır. %0 görüntüyü değiştirmez, %100 en güçlü düzeltmeyi uygular.",
   "Combat & Actions": "Çatışma ve eylemler",
   "Coming from LarpCity?": "LarpCity'den mi geçiyorsunuz?",
   "Compiled shaders and pipeline cache": "Derlenmiş shader'lar ve işlem hattı önbelleği",

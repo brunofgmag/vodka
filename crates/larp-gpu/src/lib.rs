@@ -66,6 +66,7 @@ pub mod xess;
 pub mod xefg;
 mod fsrfg;
 pub mod capture;
+pub mod color_filter;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]

@@ -485,6 +485,8 @@ export default {
   "Close window": "Fermer la fenêtre",
   "Color Presets": "Palettes prédéfinies",
   "Color Theme": "Thème de couleur",
+  "Colour filter": "Filtre de couleur",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "Réduit la dominante jaune de l’image. À 0 %, l’image reste inchangée ; à 100 %, la correction est maximale.",
   "Combat & Actions": "Combat et actions",
   "Coming from LarpCity?": "Vous venez de LarpCity ?",
   "Command recording threads (valid range: 5–8; runtime clamps outside this range).": "Nombre de threads d’enregistrement des commandes (plage valide : 5 à 8 ; toute valeur en dehors de cette plage est automatiquement ajustée).",

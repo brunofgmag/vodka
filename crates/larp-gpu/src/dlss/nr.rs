@@ -291,11 +291,11 @@ fn give_up(why: String) {
 
 /// How our passes read and write the title's picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Picture {
+pub(crate) struct Picture {
     /// HDR10: PQ over BT.2020.
     hdr: bool,
     /// The format our passes view the picture in.
-    view: DXGI_FORMAT,
+    pub(crate) view: DXGI_FORMAT,
     /// That view decodes sRGB itself.
     srgb_view: bool,
     /// The resolved picture's format: the view's without sRGB (an
@@ -307,7 +307,7 @@ struct Picture {
 /// The picture's resource format as our passes take it, where they can:
 /// 8 or 10 bits a channel, and HDR10 (`hdr`, the swap chain's colour
 /// space) only in 10 bits.
-fn picture(resource: DXGI_FORMAT, hdr: bool) -> Option<Picture> {
+pub(crate) fn picture(resource: DXGI_FORMAT, hdr: bool) -> Option<Picture> {
     let (view, srgb_view) = match resource.0 {
         27 | 28 => (28, false),
         29 => (29, true),
@@ -332,7 +332,7 @@ fn picture(resource: DXGI_FORMAT, hdr: bool) -> Option<Picture> {
     })
 }
 
-fn valid_surface(
+pub(crate) fn valid_surface(
     desc: &D3D12_RESOURCE_DESC,
     size: [u32; 2],
     format: DXGI_FORMAT,
@@ -454,7 +454,7 @@ struct Pass {
     step: u32,
 }
 
-const SHADER: &str = include_str!("nr/shader.hlsl");
+const SHADER: &str = concat!(include_str!("../transfer.hlsl"), "\n", include_str!("nr/shader.hlsl"));
 
 /// The shader's constants, as its `Params`.
 #[repr(C)]
@@ -683,7 +683,7 @@ impl Pass {
 /// A title texture a list of ours reads, held until that list
 /// has run (the title may let go of it before then), and let go of then
 /// the way the host lets go of what its lists name ([`crate::host::retire`]).
-struct Held(Option<ID3D12Resource>);
+pub(crate) struct Held(pub(crate) Option<ID3D12Resource>);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -871,7 +871,7 @@ impl State {
 }
 
 /// A texture of ours for a picture of `width` by `height` in `format`.
-fn texture(
+pub(crate) fn texture(
     host: &Host,
     [width, height]: [u32; 2],
     format: DXGI_FORMAT,

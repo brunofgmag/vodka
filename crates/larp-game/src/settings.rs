@@ -89,6 +89,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// Live reduction of the picture's yellow cast (`larp_gpu::color_filter`).
+    ColorFilter,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
@@ -150,6 +152,7 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
+            Target::ColorFilter => Some("0%"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::TreeFix => Some("off"),
             Target::Lod(_) => Some("100%"),
@@ -182,6 +185,7 @@ impl Target {
             | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::PanelScale
             | Target::RainFix
             | Target::PerfAlerts
@@ -446,6 +450,14 @@ const fn lod(key: &'static str, label: &'static str, about: &'static str, which:
         env: None,
     }
 }
+
+const COLOR_FILTER_REDUCTION: &[Choice] = &[
+    c("0%", 0.0),
+    c("25%", 25.0),
+    c("50%", 50.0),
+    c("75%", 75.0),
+    c("100%", 100.0),
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -787,6 +799,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "color_filter",
+        page: Page::Picture,
+        label: "Colour filter",
+        about: "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.",
+        target: Target::ColorFilter,
+        choices: COLOR_FILTER_REDUCTION,
+        when: When::Now,
+        env: Some("LARP_COLOR_FILTER"),
     },
     Setting {
         key: "vignette",
@@ -1206,6 +1228,19 @@ mod tests {
         assert_eq!(def.choices, SWITCH);
         assert_eq!(def.env, None, "the launcher must not lock the F10 switch");
         assert_eq!(def.target.layer_default(), Some("launcher"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+    }
+
+    #[test]
+    fn color_filter_is_a_live_opt_in_picture_setting() {
+        let def = SETTINGS.iter().find(|s| s.key == "color_filter").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::ColorFilter);
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.target.layer_default(), Some("0%"));
+        assert_eq!(def.choices, COLOR_FILTER_REDUCTION);
+        assert_eq!(def.env, Some("LARP_COLOR_FILTER"));
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
     }

@@ -489,6 +489,8 @@ export default {
   "Close window": "Закрыть окно",
   "Color Presets": "Готовые палитры",
   "Color Theme": "Цветовая тема",
+  "Colour filter": "Цветовой фильтр",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "Уменьшает желтизну изображения. При 0% изображение не меняется, при 100% коррекция максимальна.",
   "Combat & Actions": "Бой и действия",
   "Coming from LarpCity?": "Переходите с LarpCity?",
   "Command recording threads (valid range: 5–8; runtime clamps outside this range).": "Потоки записи команд. Допустимо от 5 до 8. Значения за пределами диапазона округляются до ближайшей границы.",

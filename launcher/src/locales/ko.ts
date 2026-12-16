@@ -483,6 +483,8 @@ export default {
   "Close window": "창 닫기",
   "Color Presets": "색상 프리셋",
   "Color Theme": "색상 테마",
+  "Colour filter": "색상 필터",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "화면의 노란 기운을 줄입니다. 0%에서는 원본을 유지하고 100%에서는 가장 강하게 보정합니다.",
   "Combat & Actions": "전투 및 동작",
   "Coming from LarpCity?": "LarpCity에서 옮겨오셨나요?",
   "Command recording threads (valid range: 5–8; runtime clamps outside this range).": "명령 기록 스레드 수입니다 (유효 범위: 5–8개; 범위 밖 값은 런타임에서 자동 제한됩니다).",

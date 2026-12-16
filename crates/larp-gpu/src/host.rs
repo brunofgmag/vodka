@@ -11456,7 +11456,8 @@ impl Host {
 
     /// [`Host::run_own`] for a list of the layer's that reads the picture
     /// the title presents and what the title's lists made for it (on
-    /// either host queue), and writes only private textures (`crate::dlss::nr`).
+    /// either host queue), and writes only private textures (`crate::dlss::nr`,
+    /// `crate::color_filter`).
     /// Neither is a flight's, so the cross-queue tracking does not see
     /// them: the graphics queue goes behind every compute flight in the
     /// air first, and the list is marked as a send of the layer's, so that
@@ -15764,6 +15765,7 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    filter: crate::color_filter::Filter,
     hwnd: HWND,
     meter: Meter,
 }
@@ -16513,6 +16515,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    p.filter.resize();
                     let was = SWAPCHAIN_SIZE.swap(
                         (u64::from(width) << 32) | u64::from(height),
                         Ordering::AcqRel,
@@ -16545,7 +16548,9 @@ impl Host {
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
-        let shown = enhanced.as_deref().unwrap_or(shown);
+        let corrected = p.filter.present(self, enhanced.as_deref().unwrap_or(shown), size, format);
+        let selected = corrected.or(enhanced);
+        let shown = selected.as_deref().unwrap_or(shown);
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
@@ -16590,7 +16595,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
-            if let Some(scene) = enhanced.as_ref() {
+            if let Some(scene) = selected.as_ref() {
                 copy.hold(Box::new(scene.clone()));
             }
             copy.note_gpu_work();
@@ -16651,7 +16656,7 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 for plane in &over {
-                    crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, crate::planes::Layer::Overlay);
                 }
             }
 
@@ -16893,6 +16898,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                filter: Default::default(),
                 hwnd,
                 meter: Meter::new(),
             })

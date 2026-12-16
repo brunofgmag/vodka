@@ -465,6 +465,8 @@ export default {
   "Close window": "إغلاق النافذة",
   "Color Presets": "مجموعات ألوان جاهزة",
   "Color Theme": "سمة الألوان",
+  "Colour filter": "مرشح الألوان",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "يقلّل اصفرار الصورة. عند 0% تبقى الصورة كما هي، وعند 100% يُطبّق أقصى تصحيح.",
   "Combat & Actions": "القتال والحركات",
   "Coming from LarpCity?": "هل كنت تستخدم LarpCity؟",
   "Compiled shaders and pipeline cache": "المظللات المجمّعة وذاكرة التخزين المؤقت لمسارات الرسم",

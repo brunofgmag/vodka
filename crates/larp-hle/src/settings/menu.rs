@@ -175,7 +175,7 @@ fn picture_page(key: &str) -> usize {
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "lens_flare" | "motion_blur"
         | "motion_blur_limit" | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval"
-        | "rain_fix" | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
+        | "rain_fix" | "panel_scale" | "perf_alerts" | "color_filter" => HDR_FX_PAGE,
         _ => PICTURE_PAGE,
     }
 }
@@ -1758,6 +1758,32 @@ mod tests {
         for (pick, expected) in [(Some(1), Some(true)), (Some(0), Some(false)), (None, None)] {
             change(&mut s, i, pick);
             assert_eq!(crate::settings::rain_fix(), expected);
+            let saved = std::fs::read_to_string(&s.path).unwrap();
+            assert!(saved.contains("; keep"));
+            let reread = crate::settings::options(&s.path, &file::File::parse(&saved));
+            assert_eq!(reread[i].running, pick);
+        }
+        std::fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
+    fn color_filter_changes_live_and_saves_percent_choices() {
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-color-filter-menu-{}.ini", std::process::id()));
+        let contents = "[picture]\ncolor_filter = default\n; keep\n";
+        std::fs::write(&s.path, contents).unwrap();
+        s.file = file::File::parse(contents);
+        s.opts = crate::settings::options(&s.path, &s.file);
+        let i = s.opts.iter().position(|o| o.def.target == Target::ColorFilter).unwrap();
+        s.opts[i].env = None;
+        s.opts[i].running = None;
+        assert!(!on_page(&s, PICTURE_PAGE).contains(&i));
+        assert!(on_page(&s, HDR_FX_PAGE).contains(&i));
+        assert_eq!(s.opts[i].when(false), When::Now);
+        assert_eq!(s.opts[i].written(), None);
+        for (pick, expected) in [(Some(1), 25), (Some(4), 100), (None, 0)] {
+            change(&mut s, i, pick);
+            assert_eq!(larp_gpu::color_filter::reduction_percent(), expected);
             let saved = std::fs::read_to_string(&s.path).unwrap();
             assert!(saved.contains("; keep"));
             let reread = crate::settings::options(&s.path, &file::File::parse(&saved));

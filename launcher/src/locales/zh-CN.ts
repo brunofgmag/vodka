@@ -481,6 +481,8 @@ export default {
   "Close window": "关闭窗口",
   "Color Presets": "配色预设",
   "Color Theme": "配色主题",
+  "Colour filter": "色彩滤镜",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "减轻画面偏黄的问题。0% 保留原始画面，100% 时校正效果最强。",
   "Combat & Actions": "战斗与动作",
   "Coming from LarpCity?": "从 LarpCity 迁移？",
   "Command recording threads. Recommended: 5–8 workers.": "用于记录渲染命令的工作线程数。建议设为 5–8。",

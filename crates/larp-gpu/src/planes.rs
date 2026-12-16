@@ -27,12 +27,13 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const SOURCE: &str = r#"
+const SOURCE: &str = concat!(include_str!("transfer.hlsl"), r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
+    float reduction;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -44,17 +45,24 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
-float3 linear_to_pq(float3 nits) {
-    float3 y = saturate(nits / 10000.0);
-    float3 p = pow(y, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
-}
 // Match the exact sampling of the UI composite, including scaled edges.
 float ui_alpha(Corner c) : SV_Target {
     return saturate(plane.Sample(stretch, c.uv).a);
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
+    if (reduction > 0.0) {
+        bool hdr = (flags & 1u) != 0u;
+        bool srgb_view = (flags & 4u) != 0u;
+        float3 rgb = hdr ? pq_to_nits(col.rgb) : (srgb_view ? col.rgb : srgb_to_linear(col.rgb));
+        // Only neutralise the excess shared by red and green. Limit the
+        // blue lift to 30% of its light so saturated yellows stay yellow.
+        float lift = reduction * clamp(min(rgb.r, rgb.g) - rgb.b, 0.0, 0.30 * rgb.b);
+        // Subtract the added luminance in BT.2020 or BT.709, respectively.
+        rgb += lift * (float3(0.0, 0.0, 1.0) - (hdr ? 0.0593 : 0.0722));
+        if (lift > 0.0 || srgb_view)
+            col.rgb = hdr ? nits_to_pq(rgb) : linear_to_srgb(rgb);
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -65,12 +73,12 @@ float4 texel(Corner c) : SV_Target {
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
+        col.rgb = nits_to_pq(lin2020 * paper_white_nits) * alpha;
         col.a = alpha;
     }
     return col;
 }
-"#;
+"#);
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
@@ -130,7 +138,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 2,
+                        Num32BitValues: 3,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -247,10 +255,16 @@ impl Pass {
     }
 }
 
+pub(crate) enum Layer {
+    Scene,
+    Overlay,
+    Corrected(f32),
+}
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
 /// over all of `back`: `back` a render target of `size` and `format`,
-/// `plane` readable by pixel shaders and viewed as `viewed`; blended over
-/// what `back` holds (`blend`) or in place of it. The draw sets the list's
+/// `plane` readable by pixel shaders and viewed as `viewed`; overlays blend
+/// over what `back` holds, scenes replace it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
 pub(crate) fn record(
@@ -261,8 +275,9 @@ pub(crate) fn record(
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
-    blend: bool,
+    layer: Layer,
 ) -> bool {
+    let blend = matches!(layer, Layer::Overlay);
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -287,8 +302,16 @@ pub(crate) fn record(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        let mut flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+        let reduction = if let Layer::Corrected(strength) = layer {
+            if matches!(viewed, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+                flags |= 4;
+            }
+            strength
+        } else {
+            0.0
+        };
+        let constants = [crate::hdr::paper_white().to_bits(), flags, reduction.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -312,4 +335,12 @@ fn compile_ui_mask_and_composite() {
     for entry in [s!("ui_alpha"), s!("texel")] {
         crate::host::compile(SOURCE, entry, s!("ps_5_1")).unwrap();
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn color_filter_and_overlay_shader_compiles() {
+    use windows::core::s;
+    crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+    crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
 }

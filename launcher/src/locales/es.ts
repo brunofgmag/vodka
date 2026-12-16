@@ -466,6 +466,8 @@ export default {
   "Close window": "Cerrar ventana",
   "Color Presets": "Paletas predefinidas",
   "Color Theme": "Tema de color",
+  "Colour filter": "Filtro de color",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "Reduce el tono amarillento de la imagen. El 0 % la deja sin cambios y el 100 % aplica la máxima corrección.",
   "Combat & Actions": "Combate y acciones",
   "Coming from LarpCity?": "¿Vienes de LarpCity?",
   "Compiled shaders and pipeline cache": "Shaders compilados y caché de pipelines",

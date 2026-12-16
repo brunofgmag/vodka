@@ -490,6 +490,8 @@ export default {
   "Close window": "關閉視窗",
   "Color Presets": "配色預設",
   "Color Theme": "色彩主題",
+  "Colour filter": "色彩濾鏡",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "減輕畫面偏黃的現象。0% 保留原始畫面，100% 時校正效果最強。",
   "Combat & Actions": "戰鬥與動作",
   "Coming from LarpCity?": "從 LarpCity 遷移？",
   "Command recording threads (valid range: 5–8; runtime clamps outside this range).": "命令錄製執行緒數（有效範圍 5–8，超出範圍時執行時會自動限制）。",

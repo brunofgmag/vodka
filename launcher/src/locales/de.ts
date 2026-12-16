@@ -465,6 +465,8 @@ export default {
   "Close window": "Fenster schließen",
   "Color Presets": "Farbvorlagen",
   "Color Theme": "Farbschema",
+  "Colour filter": "Farbfilter",
+  "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.": "Verringert den Gelbstich im Bild. Bei 0 % bleibt das Bild unverändert, bei 100 % ist die Korrektur am stärksten.",
   "Combat & Actions": "Kampf & Aktionen",
   "Coming from LarpCity?": "Wechselst du von LarpCity?",
   "Compiled shaders and pipeline cache": "Kompilierte Shader und Pipeline-Cache",
