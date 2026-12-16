@@ -269,6 +269,13 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
+    // #1610, #3042: an unchecked kind lookup on the title screen. On by
+    // default: it acts only on the one read that would end the process.
+    if std::env::var_os("LARP_KIND_LOOKUP_GUARD").is_none_or(|value| value != "0")
+        && larp_loader::enable_kind_lookup_guard(&hash, image.base())
+    {
+        tracing::info!("kind lookup guard enabled (LARP_KIND_LOOKUP_GUARD=0 turns it off)");
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
