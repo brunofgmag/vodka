@@ -311,6 +311,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
+        Target::TreeFix | Target::Lod(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -380,6 +381,8 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        // Read once, before the title runs, by `apps/larp` through [`start_value`].
+        Target::TreeFix | Target::Lod(_) => {}
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -422,7 +425,9 @@ fn ours_status(def: &Setting) -> String {
         | Target::DrawScale
         | Target::PanelScale
         | Target::Field { .. }
-        | Target::OutputSize { .. } => String::new(),
+        | Target::OutputSize { .. }
+        | Target::TreeFix
+        | Target::Lod(_) => String::new(),
     }
 }
 
@@ -668,6 +673,15 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
         .find(|o| o.def.target == Target::ScreenEffect(effect))
         .and_then(Opt::written)
         .is_none_or(|v| v >= 0.5)
+}
+
+/// The value this run gives one of the layer's start-time options (the variable's, else the
+/// file's; `None` at default and before the settings are loaded): for `apps/larp`'s hooks
+/// before the title runs.
+pub fn start_value(target: Target) -> Option<f64> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    s.opts.iter().find(|o| o.def.target == target).and_then(Opt::written)
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -925,7 +939,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::TreeFix
+            | Target::Lod(_) => None,
         }
     }
 }
@@ -969,7 +985,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::TreeFix
+            | Target::Lod(_) => {}
         }
     }
 }
