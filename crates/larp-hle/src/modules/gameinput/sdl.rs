@@ -26,6 +26,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,8 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
+const SDL_JOYSTICK_CONNECTION_WIRED: c_int = 1;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -120,11 +123,26 @@ fn prefer_hid(mode: super::playstation::Mode, sdl_requested: bool) -> bool {
     }
 }
 
-fn ps_pads_to_hid() -> bool {
+pub(super) fn ps_pads_to_hid() -> bool {
     prefer_hid(
         super::playstation::mode(),
         std::env::var("LARP_DS_SDL").is_ok_and(|v| v.trim() == "1"),
     )
+}
+
+static TAKES_PS_PADS: AtomicBool = AtomicBool::new(false);
+static HAS_PS_PAD: AtomicBool = AtomicBool::new(false);
+
+/// SDL has a PlayStation pad open now.
+pub(super) fn has_ps_pad() -> bool {
+    HAS_PS_PAD.load(Ordering::Acquire)
+}
+
+/// SDL runs and is to have the PlayStation pads: the HID reader opens none
+/// beside it. False while SDL lists a pad it could not open and has no
+/// PlayStation pad, so that the reader can take that one.
+pub(super) fn takes_ps_pads() -> bool {
+    TAKES_PS_PADS.load(Ordering::Acquire)
 }
 
 type Gamepad = *mut c_void;
@@ -167,6 +185,8 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_connection_state: c"SDL_GetGamepadConnectionState" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -376,9 +396,15 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    is_ps5: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
+    /// The title's last request (resumed if the USB haptics stop).
+    wanted_rumble: Motors,
+    /// True while SDL's rumble is held back for the USB audio haptics of a
+    /// wired DualSense.
+    haptics_suppressed: bool,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -451,6 +477,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// [`ps_pads_to_hid`], which does not change while the process runs.
+    ps_pads_to_hid: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -470,10 +498,13 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        ps_pads_to_hid: ps_pads_to_hid(),
     };
     // The first poll sees the pads there are.
     thread.tick();
     if ready.send(Ok(what)).is_err() {
+        TAKES_PS_PADS.store(false, Ordering::Release);
+        HAS_PS_PAD.store(false, Ordering::Release);
         thread.stop();
         return;
     }
@@ -489,6 +520,16 @@ impl Thread<'_> {
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
         self.plug();
+        let has_ps_pad = self
+            .pads
+            .iter()
+            .flatten()
+            .any(|pad| pad.is_ps5 || is_playstation_name(&pad.name));
+        HAS_PS_PAD.store(has_ps_pad, Ordering::Release);
+        TAKES_PS_PADS.store(
+            !self.ps_pads_to_hid && (self.refused.is_empty() || has_ps_pad),
+            Ordering::Release,
+        );
         self.read();
         self.rumble();
     }
@@ -507,6 +548,9 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            if pad.haptics_suppressed {
+                super::haptics::set_rumble(Motors::default());
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
@@ -534,14 +578,19 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             let is_playstation = is_playstation_name(&name);
-            tracing::info!(slot, is_playstation, "host pads: connected: {name}");
+            // SAFETY: an open gamepad.
+            let is_ps5 = unsafe { (self.api.get_gamepad_type)(gamepad) } == SDL_GAMEPAD_TYPE_PS5;
+            tracing::info!(slot, is_playstation, is_ps5, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                is_ps5,
                 raw,
                 rumble: None,
+                wanted_rumble: Motors::default(),
+                haptics_suppressed: false,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -551,6 +600,10 @@ impl Thread<'_> {
                 changes: self.changes[slot],
                 is_playstation,
             });
+            // Its USB audio plays the haptics, whoever reads the pad.
+            if is_ps5 {
+                super::haptics::on_playstation_connected();
+            }
         }
     }
 
@@ -586,19 +639,80 @@ impl Thread<'_> {
 
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
+    ///
+    /// Suppresses HID rumble on a wired DualSense while USB audio haptics is
+    /// streaming so SDL's PS5 driver does not set rumble emulation flags and
+    /// mute USB channels 3–4 (sending `(0, 0)` once only if SDL was actively
+    /// rumbling, avoiding SDL's `k_EDS5EffectRumbleStart` flag pulse when idle).
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        // With two wired DualSenses nothing says which one the stream plays
+        // on: both then keep their own rumble.
+        let wired: [bool; PADS] = std::array::from_fn(|slot| {
+            self.pads[slot].as_ref().is_some_and(|pad| {
+                pad.is_ps5
+                    && is_wired_dualsense(
+                        SDL_GAMEPAD_TYPE_PS5,
+                        // SAFETY: an open gamepad.
+                        unsafe { (self.api.get_gamepad_connection_state)(pad.gamepad) },
+                    )
+            })
+        });
+        let streaming =
+            super::haptics::is_streaming() && wired.iter().filter(|&&wired| wired).count() == 1;
+        // Closing the game ends the stream (asked after it): the rumble held
+        // back for it must not start now, with nothing left to stop it.
+        if super::haptics::stopping() {
+            for pad in self.pads.iter_mut().flatten() {
+                if pad.rumble.take().is_some() {
+                    // SAFETY: an open gamepad.
+                    unsafe { (self.api.rumble_gamepad)(pad.gamepad, 0, 0, 0) };
+                }
+            }
+            return;
+        }
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
+            let suppress = streaming && wired[slot];
             let held = pad
                 .rumble
                 .filter(|(request, sent)| {
                     request.speeds() == (0, 0) || sent.elapsed() >= RUMBLE_RESEND
                 })
                 .map(|(request, _)| request);
-            let Some(request) = asked[slot].or(held) else {
+            // VODKA: Sony pads reach SDL only with LARP_DS_SDL=1, or with
+            // LARP_DUALSENSE=0 (else the HID reader owns them); say when the
+            // suppression starts and ends.
+            if suppress != pad.haptics_suppressed {
+                tracing::info!(
+                    slot,
+                    suppressed = suppress,
+                    "host pads: SDL rumble on the wired DualSense {}",
+                    if suppress {
+                        "held back while USB audio haptics streams"
+                    } else {
+                        "resumed (USB audio haptics stopped)"
+                    }
+                );
+            }
+            let was_suppressed = pad.haptics_suppressed;
+            let request = resolve_rumble(
+                asked[slot],
+                held,
+                pad.rumble.is_some(),
+                &mut pad.wanted_rumble,
+                &mut pad.haptics_suppressed,
+                suppress,
+            );
+            // The stream plays this pad's rumble instead (#1909).
+            if suppress && (!was_suppressed || asked[slot].is_some()) {
+                super::haptics::set_rumble(pad.wanted_rumble);
+            } else if was_suppressed && !suppress {
+                super::haptics::set_rumble(Motors::default());
+            }
+            let Some(request) = request else {
                 continue;
             };
             let speeds @ (low, high) = request.speeds();
@@ -648,6 +762,32 @@ fn pump() {
     }
 }
 
+fn is_wired_dualsense(gamepad_type: c_int, connection_state: c_int) -> bool {
+    gamepad_type == SDL_GAMEPAD_TYPE_PS5 && connection_state == SDL_JOYSTICK_CONNECTION_WIRED
+}
+
+fn resolve_rumble(
+    asked: Option<Motors>,
+    held: Option<Motors>,
+    rumble_active: bool,
+    wanted: &mut Motors,
+    was_suppressed: &mut bool,
+    suppress_for_audio_haptics: bool,
+) -> Option<Motors> {
+    if let Some(request) = asked {
+        *wanted = request;
+    }
+    if suppress_for_audio_haptics {
+        *was_suppressed = true;
+        return rumble_active.then(Motors::default);
+    }
+    // A request from before a mute resolves to still motors: nothing to resume.
+    let resumed = std::mem::take(was_suppressed)
+        .then_some(*wanted)
+        .filter(|request| request.speeds() != (0, 0));
+    asked.or(resumed).or(held)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,6 +801,45 @@ mod tests {
             assert_eq!(prefer_hid(Mode::Auto, sdl), !sdl);
             assert_eq!(prefer_hid(Mode::Both, sdl), !sdl);
         }
+    }
+
+    #[test]
+    fn wired_dualsense_detection_only_matches_usb_ps5() {
+        assert!(is_wired_dualsense(
+            SDL_GAMEPAD_TYPE_PS5,
+            SDL_JOYSTICK_CONNECTION_WIRED
+        ));
+        assert!(!is_wired_dualsense(SDL_GAMEPAD_TYPE_PS5, 2)); // wireless Bluetooth
+        assert!(!is_wired_dualsense(SDL_GAMEPAD_TYPE_PS5, 0)); // unknown
+        assert!(!is_wired_dualsense(5, SDL_JOYSTICK_CONNECTION_WIRED)); // PS4
+        assert!(!is_wired_dualsense(3, SDL_JOYSTICK_CONNECTION_WIRED)); // Xbox One
+    }
+
+    #[test]
+    fn resolve_rumble_suppresses_wired_dualsense_while_streaming_and_resumes() {
+        use super::super::Feedback;
+        let mut wanted = Motors::default();
+        let mut suppressed = false;
+        let mut step = |asked, held, active, suppress| {
+            resolve_rumble(asked, held, active, &mut wanted, &mut suppressed, suppress)
+        };
+        let rumble = Feedback::current().motors(0x8000, 0x4000);
+        let stop = Feedback::current().motors(0, 0);
+
+        // While streaming and idle, requests are dropped without a stop.
+        assert_eq!(step(Some(rumble), None, false, true), None);
+        assert_eq!(step(None, None, false, true), None);
+
+        // If streaming stops (e.g. F10 live toggle off), held title rumble resumes.
+        assert_eq!(step(None, None, false, false), Some(rumble));
+
+        // If streaming starts while SDL is actively rumbling, stop it once to release VCM.
+        assert_eq!(step(None, Some(rumble), true, true), Some(Motors::default()));
+        assert_eq!(step(None, None, false, true), None);
+
+        // If title stops rumble while suppressed, nothing resumes when streaming later ends.
+        assert_eq!(step(Some(stop), None, false, true), None);
+        assert_eq!(step(None, None, false, false), None);
     }
 
     #[test]

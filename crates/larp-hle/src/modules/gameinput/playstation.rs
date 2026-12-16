@@ -172,6 +172,11 @@ pub(super) fn env_flag(name: &str) -> bool {
 /// threads when pads connect or disconnect after launch).
 static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether a PlayStation pad is open now ([`CONNECTED_NOW`]).
+pub(super) fn connected_now() -> bool {
+    CONNECTED_NOW.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Set when the process is exiting so every open pad sends a trigger release
 /// (`0x05`) and motor stop `(0, 0)` before termination.
 static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -366,6 +371,20 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
 /// back to `LARP_DS_TRIGGER_STRENGTH` env var, defaulting to `Strong`).
 static LIVE_TRIGGER_INTENSITY: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0xFF);
+
+/// Whether DualSense reports set the motor power level to full
+/// (`LARP_DS_FULL_POWER`, default on). The PS5 does (pad in a PS5 replay:
+/// same as the console); without it the pad keeps its own, lower trigger
+/// power on PC and every trigger effect feels softer than on PS5.
+fn full_power() -> bool {
+    static FULL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        !matches!(
+            larp_core::switch::word("LARP_DS_FULL_POWER", &["0", "off", "1", "on"]),
+            Some("0" | "off")
+        )
+    });
+    *FULL
+}
 
 fn configured_trigger_intensity() -> super::ps5_trigger::Intensity {
     static INTENSITY: std::sync::LazyLock<super::ps5_trigger::Intensity> =
@@ -922,7 +941,7 @@ fn dongle_empty(report: &[u8]) -> bool {
 }
 
 /// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for byte in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(*byte);
@@ -931,6 +950,24 @@ fn crc32(parts: &[&[u8]]) -> u32 {
         }
     }
     !crc
+}
+
+/// DualSense-specific output-report options controlling the lightbar, VCM
+/// audio-haptics mux, and firmware rumble emulation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DualSenseOutput {
+    /// Optional RGB lightbar colour to include in this output report.
+    pub lightbar: Option<[u8; 3]>,
+    /// When true, USB 4-channel WASAPI audio haptics owns the VCM actuators,
+    /// so HID rumble flags (`valid_flag0` 0x01/0x02, `valid_flag2` 0x04) must
+    /// stay cleared (setting them mutes USB channels 3–4). Also set while a
+    /// Bluetooth pad's 0x32 haptics stream (#3351) owns them.
+    pub audio_haptics_active: bool,
+    /// Opt in to Sony's firmware >= 2.24 improved HID rumble emulation
+    /// (`COMPATIBLE_VIBRATION2`, `valid_flag2 |= 0x04`) via `LARP_DS_RUMBLE_V2=1`.
+    /// When false (default), keeps stock v1 rumble (`valid_flag0 = 0x03`) when
+    /// audio haptics is not streaming so older firmware and Bluetooth match `main`.
+    pub rumble_v2: bool,
 }
 
 /// The output report that sets the motors (`low` the left, heavy one;
@@ -949,9 +986,18 @@ pub(super) fn rumble_report(
     high: u16,
     triggers: Triggers,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
+    rumble_report_with_options(
+        pad,
+        bluetooth,
+        length,
+        low,
+        high,
+        triggers,
+        DualSenseOutput::default(),
+    )
 }
 
+#[cfg(any(windows, test))]
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -961,12 +1007,33 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
+    rumble_report_with_options(
+        pad,
+        bluetooth,
+        length,
+        low,
+        high,
+        triggers,
+        DualSenseOutput {
+            lightbar,
+            ..Default::default()
+        },
+    )
+}
+
+pub(super) fn rumble_report_with_options(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    opts: DualSenseOutput,
+) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
-        48
-    } else {
-        32
-    };
+    // DualSense USB report 0x02 is 48 bytes so `valid_flag2` (byte 39) and
+    // lightbar fields (bytes 45..47) are always inside the packet.
+    let min_usb = if pad == Sony::DualSense { 48 } else { 32 };
     let mut r = vec![0u8; if bluetooth { 78 } else { length.max(min_usb) }];
     // Where the part both transports share (flags, then the motors) starts.
     let common = match (pad, bluetooth) {
@@ -990,20 +1057,37 @@ pub(super) fn rumble_report_with_lightbar(
             3
         }
     };
-    // DualSense: compatible vibration and haptics select, plus the triggers
-    // that carry an effect. DualShock 4: motors, plus RGB light bar when set.
-    r[common] = match pad {
-        Sony::DualSense => 0x03,
-        Sony::DualShock4 => 0x01,
-    };
-    let motors = match pad {
-        Sony::DualSense => common + 2,
-        Sony::DualShock4 => common + 3,
-    };
-    r[motors] = high;
-    r[motors + 1] = low;
     match pad {
+        Sony::DualShock4 => {
+            r[common] = 0x01;
+            r[common + 3] = high;
+            r[common + 4] = low;
+            if let Some([red, green, blue]) = opts.lightbar
+                && r.len() > common + 7
+            {
+                // DS4_OUTPUT_VALID_FLAG0_LED (0x02): RGB at common+5..=common+7
+                // (USB bytes 6..=8, Bluetooth bytes 8..=10).
+                r[common] |= 0x02;
+                r[common + 5] = red;
+                r[common + 6] = green;
+                r[common + 7] = blue;
+            }
+        }
         Sony::DualSense => {
+            // Enable HID rumble emulation only when audio haptics does not own
+            // the VCM actuators and a motor level is non-zero. Leaving these
+            // flags cleared stops emulated rumble and restores USB ch 3-4 audio
+            // haptics without touching unrelated power_save_control bits.
+            if !opts.audio_haptics_active && (low > 0 || high > 0) {
+                r[common] |= 0x02; // DS_OUTPUT_VALID_FLAG0_HAPTICS_SELECT
+                if opts.rumble_v2 {
+                    r[common + 38] |= 0x04; // DS_OUTPUT_VALID_FLAG2_COMPATIBLE_VIBRATION2 (fw >= 2.24)
+                } else {
+                    r[common] |= 0x01; // DS_OUTPUT_VALID_FLAG0_COMPATIBLE_VIBRATION (default v1)
+                }
+                r[common + 2] = high;
+                r[common + 3] = low;
+            }
             if triggers.right[0] != 0 {
                 r[common] |= 0x04;
                 r[common + 10..common + 21].copy_from_slice(&triggers.right);
@@ -1012,7 +1096,14 @@ pub(super) fn rumble_report_with_lightbar(
                 r[common] |= 0x08;
                 r[common + 21..common + 32].copy_from_slice(&triggers.left);
             }
-            if let Some([red, green, blue]) = lightbar
+            if full_power() && r.len() > common + 36 {
+                // DS_OUTPUT_VALID_FLAG1_MOTOR_POWER_LEVEL (0x40); USB byte 37 /
+                // Bluetooth byte 39: trigger reduction (low nibble) and rumble
+                // reduction (high nibble), both 0: full power.
+                r[common + 1] |= 0x40;
+                r[common + 36] = 0;
+            }
+            if let Some([red, green, blue]) = opts.lightbar
                 && r.len() > common + 46
             {
                 // DS_OUTPUT_VALID_FLAG1_LIGHTBAR_CONTROL_ENABLE (0x04)
@@ -1022,18 +1113,6 @@ pub(super) fn rumble_report_with_lightbar(
                 r[common + 44] = red;
                 r[common + 45] = green;
                 r[common + 46] = blue;
-            }
-        }
-        Sony::DualShock4 => {
-            if let Some([red, green, blue]) = lightbar
-                && r.len() > common + 7
-            {
-                // DS4_OUTPUT_VALID_FLAG0_LED (0x02): RGB at common+5..=common+7
-                // (USB bytes 6..=8, Bluetooth bytes 8..=10).
-                r[common] |= 0x02;
-                r[common + 5] = red;
-                r[common + 6] = green;
-                r[common + 7] = blue;
             }
         }
     }
@@ -1046,15 +1125,16 @@ pub(super) fn rumble_report_with_lightbar(
 }
 
 /// Builds the shutdown output report sent when the game exits: stops both
-/// rumble motors, explicitly releases both DualSense adaptive triggers (`0x05`),
-/// and optionally restores the default light bar colour if the title changed it.
+/// rumble motors (restoring DualSense audio-haptics readiness), explicitly
+/// releases both DualSense adaptive triggers (`0x05`), and optionally restores
+/// the default light bar colour if the title changed it.
 pub(super) fn release_report(
     pad: Sony,
     bluetooth: bool,
     length: usize,
     reset_lightbar: bool,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(
+    rumble_report_with_options(
         pad,
         bluetooth,
         length,
@@ -1064,12 +1144,147 @@ pub(super) fn release_report(
             left: effect_off(),
             right: effect_off(),
         },
-        reset_lightbar.then_some(LIGHTBAR_DEFAULT),
+        DualSenseOutput {
+            lightbar: reset_lightbar.then_some(LIGHTBAR_DEFAULT),
+            ..Default::default()
+        },
     )
 }
 
+/// Where a wired DualSense plays USB audio channels 1 and 2. The pad's own
+/// default is the headphone jack with its speaker muted, headphones in or
+/// not, until an output report selects the speaker (Linux `hid-playstation`
+/// does the same: `audio_control` output path 0 or 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AudioPath {
+    Jack,
+    Speaker,
+}
+
+/// The path a wired DualSense should use: its speaker while the speaker
+/// plays the `Pad` group and no headphones are in the pad, else the jack.
+pub(super) fn audio_path(speaker_live: bool, headphones: bool) -> AudioPath {
+    if speaker_live && !headphones {
+        AudioPath::Speaker
+    } else {
+        AudioPath::Jack
+    }
+}
+
+/// Adds an audio path switch to a USB DualSense output report (`0x02`); any
+/// other report is left as it is. Speaker: output path 3 (the right channel
+/// to the speaker, which is fine since the `Pad` group is the same on both),
+/// speaker volume 100% and the speaker preamp at 2 (~30%). Jack: path 0, the
+/// pad's default.
+pub(super) fn with_audio_path(report: &mut [u8], pad: Sony, bluetooth: bool, path: AudioPath) {
+    // Offsets from the shared block, which starts at byte 1 of report 0x02.
+    const COMMON: usize = 1;
+    if pad != Sony::DualSense || bluetooth || report.first() != Some(&0x02) {
+        return;
+    }
+    if report.len() <= COMMON + 37 {
+        return;
+    }
+    // DS_OUTPUT_VALID_FLAG0_AUDIO_CONTROL_ENABLE
+    report[COMMON] |= 0x80;
+    match path {
+        AudioPath::Speaker => {
+            // DS_OUTPUT_VALID_FLAG0_SPEAKER_VOLUME_ENABLE
+            report[COMMON] |= 0x20;
+            report[COMMON + 5] = 0x64; // speaker volume (pad range ~0x3d..0x64)
+            report[COMMON + 7] = 3 << 4; // audio_control: output path 3
+            // DS_OUTPUT_VALID_FLAG1_AUDIO_CONTROL2_ENABLE
+            report[COMMON + 1] |= 0x80;
+            report[COMMON + 37] = 0x02; // audio_control2: speaker preamp gain 2
+        }
+        AudioPath::Jack => report[COMMON + 7] = 0,
+    }
+}
+
+/// Whether headphones are plugged into a DualSense, from one of its input
+/// reports (`DS_STATUS1_HP_DETECT`: bit 0 of byte 54 of report `0x01` over
+/// USB, byte 55 of report `0x31` over Bluetooth). `false` for anything else.
+pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
+    let at = match (pad, report.first(), bluetooth) {
+        (Sony::DualSense, Some(0x01), false) => 54,
+        (Sony::DualSense, Some(0x31), true) => 55,
+        _ => return false,
+    };
+    report.get(at).is_some_and(|status| status & 0x01 != 0)
+}
+
+/// VODKA: whether a Bluetooth link can carry the HD haptics stream, from how
+/// often the pad's input reports arrive in the first [`LinkCheck::SPAN`] of a
+/// connection. A DualSense on a good link sends 250 or more a second. A link
+/// far below that (seen: about 33 a second, in steps of ~30 ms, on a USB
+/// adapter that keeps the pad on a power-saving schedule) has no room for the
+/// stream's 47 more reports a second either: they crowd the pad's input out,
+/// and its controls drop every time it vibrates.
+pub(super) struct LinkCheck {
+    first: Option<std::time::Instant>,
+    reports: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum LinkVerdict {
+    /// Not long enough yet.
+    Pending,
+    /// Input reports a second, at or above the minimum.
+    Fast(f64),
+    /// Input reports a second, below the minimum.
+    Slow(f64),
+}
+
+impl LinkCheck {
+    pub(super) const SPAN: std::time::Duration = std::time::Duration::from_secs(2);
+    /// The fewest input reports a second the stream is tried on
+    /// (`LARP_DS_BT_MIN_RATE` overrides it).
+    pub(super) const MIN_RATE: f64 = 100.0;
+
+    pub(super) fn new() -> Self {
+        Self {
+            first: None,
+            reports: 0,
+        }
+    }
+
+    /// One more input report at `now`; the verdict once [`Self::SPAN`]
+    /// passed since the first.
+    pub(super) fn report(&mut self, now: std::time::Instant, min_rate: f64) -> LinkVerdict {
+        let first = *self.first.get_or_insert(now);
+        self.reports = self.reports.saturating_add(1);
+        let span = now.saturating_duration_since(first);
+        if span < Self::SPAN {
+            return LinkVerdict::Pending;
+        }
+        // Intervals between reports over the time they took.
+        let rate = f64::from(self.reports - 1) / span.as_secs_f64();
+        if rate >= min_rate {
+            LinkVerdict::Fast(rate)
+        } else {
+            LinkVerdict::Slow(rate)
+        }
+    }
+}
+
+/// VODKA: a DualSense's battery from one of its input reports, as
+/// `(level, charging)`: the low half of byte 53 of report `0x01` over USB,
+/// byte 54 of report `0x31` over Bluetooth, is the level (0 to 10), the high
+/// half the charging state (0 on battery, 1 charging, 2 full). `None` for
+/// anything else.
+pub(super) fn battery(pad: Sony, report: &[u8], bluetooth: bool) -> Option<(u8, u8)> {
+    let at = match (pad, report.first(), bluetooth) {
+        (Sony::DualSense, Some(0x01), false) => 53,
+        (Sony::DualSense, Some(0x31), true) => 54,
+        _ => return None,
+    };
+    report.get(at).map(|status| (status & 0x0F, status >> 4))
+}
+
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble, watch};
+#[cfg(test)]
+pub(super) use host::watching;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1202,8 +1417,8 @@ mod host {
         HidD_GetSerialNumberString, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_INVALID_USER_BUFFER, ERROR_IO_PENDING,
+        GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -1216,10 +1431,11 @@ mod host {
 
     use super::super::Motors;
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-        release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
-        sync_active_hooks, triggers,
+        AudioPath, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers,
+        apply_split_click, audio_path, battery, clear_effects, dongle_empty, effect_off, enabled,
+        headphones_in, lightbar, mac, parse, raw_clicks, release_report,
+        resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, sync_active_hooks,
+        triggers, with_audio_path,
     };
 
     /// How often to look for newly connected pads.
@@ -1234,6 +1450,407 @@ mod host {
     /// The longest a reader waits for a rumble report to go out before it
     /// gives up on it and reads on.
     const WRITE_MS: u32 = 100;
+
+    /// VODKA: the longest a Bluetooth reader waits for the haptics writer's
+    /// report to go out before its own (`BtShared::try_turn`).
+    const TURN_WAIT: Duration = Duration::from_millis(30);
+
+    /// VODKA: input silent this long while the Bluetooth stream writes: the
+    /// link cannot carry both, and the stream stops for the connection.
+    const STALL_MS: u32 = 150;
+
+    /// VODKA: [`super::LinkCheck::MIN_RATE`], or `LARP_DS_BT_MIN_RATE`.
+    fn min_link_rate() -> f64 {
+        static RATE: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| {
+            std::env::var("LARP_DS_BT_MIN_RATE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|rate| rate.is_finite() && *rate >= 0.0)
+                .unwrap_or(super::LinkCheck::MIN_RATE)
+        });
+        *RATE
+    }
+
+    /// What a Bluetooth DualSense's reader and its haptics writer
+    /// ([`bt_haptics_writer`]) share.
+    struct BtShared {
+        /// The 4-bit sequence of the pad's output reports, `0x31` and `0x32`.
+        seq: std::sync::atomic::AtomicU8,
+        /// VODKA: held by both threads from taking a sequence number until
+        /// the report that carries it went out (see [`BtShared::turn`]).
+        writing: std::sync::Mutex<()>,
+        /// The motor speeds the title wants, low in the high half.
+        rumble: std::sync::atomic::AtomicU32,
+        stop: std::sync::atomic::AtomicBool,
+        /// This connection's id for the stream (`haptics::bt_plays`).
+        id: u64,
+        /// VODKA: when the last output report went out, as milliseconds
+        /// since `born` plus one (0: none yet), for the quiet-gap log line.
+        born: Instant,
+        wrote_at: std::sync::atomic::AtomicU64,
+        /// VODKA: the link passed its check ([`LinkCheck`]): the stream may
+        /// play. Until then, and once `gave_up` is set, the pad keeps its own
+        /// rumble in the reader's reports, as before the stream was ported.
+        ready: std::sync::atomic::AtomicBool,
+        /// VODKA: this connection's link could not carry the stream (too
+        /// slow at connect, or input stalled while it played).
+        gave_up: std::sync::atomic::AtomicBool,
+    }
+
+    impl BtShared {
+        fn new(id: u64) -> Self {
+            Self {
+                seq: Default::default(),
+                writing: std::sync::Mutex::new(()),
+                rumble: Default::default(),
+                stop: Default::default(),
+                id,
+                born: Instant::now(),
+                wrote_at: Default::default(),
+                ready: Default::default(),
+                gave_up: Default::default(),
+            }
+        }
+
+        /// Whether the stream may play on this connection now.
+        fn streams(&self) -> bool {
+            self.ready.load(Ordering::Acquire) && !self.gave_up.load(Ordering::Acquire)
+        }
+
+        fn next_seq(&self) -> u8 {
+            self.seq.fetch_add(1, Ordering::AcqRel) & 0x0F
+        }
+
+        /// VODKA: the turn to write one output report. The reader (`0x31`)
+        /// and the writer (`0x32`) share the handle and the sequence; taking
+        /// the number and writing the report under one lock sends the pad
+        /// one report at a time, in sequence order (upstream #3351 let the
+        /// two threads interleave, so a `0x31` could overtake a `0x32` with
+        /// a later number).
+        fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
+            self.writing.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// [`BtShared::turn`] for the reader: it waits at most [`TURN_WAIT`]
+        /// for a `0x32` in flight and then gives up (`None`; the report
+        /// waits for the next pass), so a slow stream write never holds the
+        /// pad's input reads up for long.
+        fn try_turn(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+            let asked = Instant::now();
+            loop {
+                match self.writing.try_lock() {
+                    Ok(guard) => return Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        return Some(poisoned.into_inner());
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if asked.elapsed() >= TURN_WAIT {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+
+        /// Notes that an output report just went out (or gave up).
+        fn wrote(&self) {
+            let ms = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+            self.wrote_at.store(ms + 1, Ordering::Relaxed);
+        }
+
+        /// Milliseconds since the last output report, `None` before the first.
+        fn since_write_ms(&self) -> Option<u64> {
+            let at = self.wrote_at.load(Ordering::Relaxed).checked_sub(1)?;
+            let now = u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Some(now.saturating_sub(at))
+        }
+    }
+
+    /// VODKA: the stream's slot after the one at `next`. When `now` is
+    /// already past it (a write that waited), the slot is one period after
+    /// `now` instead, so a late stream goes on at its pace rather than
+    /// catching up with reports back to back (upstream sent up to four in a
+    /// row). `true` when it was late.
+    pub(super) fn next_slot(next: Instant, now: Instant, period: Duration) -> (Instant, bool) {
+        let following = next + period;
+        if now >= following {
+            (now + period, true)
+        } else {
+            (following, false)
+        }
+    }
+
+    /// VODKA: how a Bluetooth pad's input reports arrive, for the log: when
+    /// the last one came, and this window's count, longest gap and the gaps
+    /// a player would feel.
+    struct InputWatch {
+        last: Instant,
+        since: Instant,
+        reports: u32,
+        longest: Duration,
+        over_50ms: u32,
+        over_100ms: u32,
+        battery: Option<(u8, u8)>,
+        /// The reader's own longest output write (its wait for the turn
+        /// included): a gap this long can be the reader's, not the pad's.
+        writing: Duration,
+        /// Output reports the reader put off for a `0x32` in flight.
+        put_off: u32,
+    }
+
+    impl InputWatch {
+        /// How often the window is logged (with `LARP_HAPTICS_LOG`).
+        const WINDOW: Duration = Duration::from_secs(5);
+
+        fn new(now: Instant) -> Self {
+            Self {
+                last: now,
+                since: now,
+                reports: 0,
+                longest: Duration::ZERO,
+                over_50ms: 0,
+                over_100ms: 0,
+                battery: None,
+                writing: Duration::ZERO,
+                put_off: 0,
+            }
+        }
+
+        fn report(&mut self, now: Instant, battery: Option<(u8, u8)>) {
+            let gap = now.saturating_duration_since(self.last);
+            self.last = now;
+            self.reports = self.reports.saturating_add(1);
+            self.longest = self.longest.max(gap);
+            if gap > Duration::from_millis(50) {
+                self.over_50ms = self.over_50ms.saturating_add(1);
+            }
+            if gap > Duration::from_millis(100) {
+                self.over_100ms = self.over_100ms.saturating_add(1);
+            }
+            if battery.is_some() {
+                self.battery = battery;
+            }
+        }
+
+        fn wrote(&mut self, took: Duration) {
+            self.writing = self.writing.max(took);
+        }
+
+        fn put_off(&mut self) {
+            self.put_off = self.put_off.saturating_add(1);
+        }
+
+        /// Logs and restarts the window once it is [`Self::WINDOW`] old.
+        fn log_window(&mut self, now: Instant, stream: Option<&BtShared>) {
+            let span = now.saturating_duration_since(self.since);
+            if span < Self::WINDOW {
+                return;
+            }
+            let (level, charging) = self.battery.unwrap_or((0xFF, 0xFF));
+            tracing::info!(
+                reports_per_s = (f64::from(self.reports) / span.as_secs_f64()).round(),
+                longest_gap_ms = self.longest.as_millis() as u64,
+                gaps_over_50ms = self.over_50ms,
+                gaps_over_100ms = self.over_100ms,
+                reader_longest_write_ms = self.writing.as_millis() as u64,
+                reader_put_off = self.put_off,
+                battery_of_10 = level,
+                charging,
+                output_wrote_ms_ago = stream.and_then(BtShared::since_write_ms),
+                "PlayStation pad over Bluetooth: input in the last 5 s"
+            );
+            *self = Self {
+                last: self.last,
+                battery: self.battery,
+                ..Self::new(now)
+            };
+        }
+    }
+
+    /// Streams the title's haptic sounds, and its rumble on the actuators, to
+    /// a DualSense on Bluetooth as reports `0x32` (`super::super::bt_haptics`),
+    /// one every 21.33 ms while there is something to play, until the reader
+    /// stops it. `handle` stays open until then.
+    fn bt_haptics_writer(handle: usize, output_len: usize, shared: std::sync::Arc<BtShared>) {
+        use super::super::{bt_haptics as bt, haptics};
+        let handle = handle as HANDLE;
+        // SAFETY: an unnamed manual-reset event; no security attributes.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return;
+        }
+        haptics::bt_attach();
+        let mut source = vec![[0f32; 2]; bt::SOURCE_FRAMES];
+        let mut decimator = bt::Decimator::new();
+        let mut synth = bt::RumbleSynth::new();
+        let mut mixed = [[0f32; 2]; bt::REPORT_FRAMES];
+        let mut frames = [[0i8; 2]; bt::REPORT_FRAMES];
+        let mut out = vec![0u8; output_len.max(bt::REPORT_LEN)];
+        // VODKA: `LARP_DS_BT_SHORT=1` writes each 0x32 at its own 142 bytes
+        // instead of padded to the longest output report (547 over
+        // Bluetooth), in case the padding goes over the air; back to padded
+        // if the driver refuses the short write.
+        let mut short = super::env_flag("LARP_DS_BT_SHORT");
+        let period = Duration::from_nanos(bt::PERIOD_NS);
+        let mut next = Instant::now();
+        // Reports since the last sound: the stream starts paused.
+        let mut quiet = bt::TAIL_REPORTS;
+        let mut counter = 0u8;
+        let (mut sent, mut failed) = (0u64, 0u64);
+        let mut announced = false;
+        // VODKA: how long writes and the wait for the turn take, and how
+        // often the beat was late, for the stop line and (with
+        // LARP_HAPTICS_LOG) every 5 s.
+        let mut total = StreamStats::new(Instant::now());
+        let mut window = StreamStats::new(Instant::now());
+        while !shared.stop.load(Ordering::Acquire) && !RELEASING.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            }
+            let was_late;
+            (next, was_late) = next_slot(next, Instant::now(), period);
+            if was_late {
+                total.late += 1;
+                window.late += 1;
+            }
+            if haptics::log_enabled() && window.since.elapsed() >= Duration::from_secs(5) {
+                if window.reports > 0 {
+                    tracing::info!(
+                        reports = window.reports,
+                        average_write_ms = window.average_write_ms(),
+                        slowest_write_ms = window.slowest_write.as_secs_f64() * 1000.0,
+                        slowest_turn_wait_ms = window.slowest_wait.as_secs_f64() * 1000.0,
+                        late = window.late,
+                        "haptics: Bluetooth stream in the last 5 s"
+                    );
+                }
+                window = StreamStats::new(Instant::now());
+            }
+            if !shared.streams() || !haptics::bt_plays(shared.id) {
+                // The reader sends the rumble in its own reports meanwhile.
+                quiet = bt::TAIL_REPORTS;
+                synth = bt::RumbleSynth::new();
+                continue;
+            }
+            let got = haptics::bt_take(&mut source);
+            source[got..].fill([0.0; 2]);
+            let gain = haptics::bt_gain();
+            let rumble = shared.rumble.load(Ordering::Relaxed);
+            let (low, high) = ((rumble >> 16) as u16, rumble as u16);
+            let mut at = 0;
+            for frame in &source {
+                let shaped = [frame[0] * gain, frame[1] * gain];
+                if let Some([left, right]) = decimator.push(shaped) {
+                    let [heavy, light] = synth.next(low, high);
+                    mixed[at] = [bt::soft_clip(left + heavy), bt::soft_clip(right + light)];
+                    at += 1;
+                }
+            }
+            debug_assert_eq!(at, bt::REPORT_FRAMES);
+            if bt::audible(&mixed) || synth.sounding() {
+                quiet = 0;
+            } else if quiet < bt::TAIL_REPORTS {
+                quiet += 1;
+            } else {
+                continue;
+            }
+            for (f, m) in frames.iter_mut().zip(&mixed) {
+                *f = [bt::to_s8(m[0]), bt::to_s8(m[1])];
+            }
+            let asked = Instant::now();
+            let turn = shared.turn();
+            let waited = asked.elapsed();
+            let report = bt::report(shared.next_seq(), counter, &frames);
+            counter = counter.wrapping_add(bt::BLOCKS as u8);
+            out[..bt::REPORT_LEN].copy_from_slice(&report);
+            let len = if short { bt::REPORT_LEN } else { out.len() };
+            let started = Instant::now();
+            let result = write_or_error(handle, event, &out[..len]);
+            let took = started.elapsed();
+            shared.wrote();
+            drop(turn);
+            total.note(waited, took);
+            window.note(waited, took);
+            // A write that ran into the next slot leaves the pad at least
+            // half a period before the next report all the same.
+            next = next.max(Instant::now() + period / 2);
+            match result {
+                Ok(()) => {
+                    sent += 1;
+                    if !announced {
+                        announced = true;
+                        tracing::info!(
+                            bytes = len,
+                            "haptics: streaming to a DualSense over Bluetooth (report 0x32, 3 kHz)"
+                        );
+                    }
+                }
+                Err(error)
+                    if short
+                        && matches!(error, ERROR_INVALID_USER_BUFFER | ERROR_INVALID_PARAMETER) =>
+                {
+                    // The driver wants the longest report's length: pad again.
+                    short = false;
+                    failed += 1;
+                    tracing::info!(
+                        error,
+                        padded = out.len(),
+                        "haptics: the pad's driver refused a 142-byte 0x32 (LARP_DS_BT_SHORT); padding it again"
+                    );
+                }
+                Err(_) => failed += 1,
+            }
+        }
+        haptics::bt_detach(shared.id);
+        // SAFETY: ours, and no write uses it any more.
+        unsafe { CloseHandle(event) };
+        if announced || failed > 0 {
+            tracing::info!(
+                sent,
+                failed,
+                late = total.late,
+                slowest_write_ms = total.slowest_write.as_secs_f64() * 1000.0,
+                slowest_turn_wait_ms = total.slowest_wait.as_secs_f64() * 1000.0,
+                "haptics: Bluetooth stream stopped"
+            );
+        }
+    }
+
+    /// VODKA: the Bluetooth stream's write times, for its log lines.
+    struct StreamStats {
+        since: Instant,
+        reports: u32,
+        writing: Duration,
+        slowest_write: Duration,
+        slowest_wait: Duration,
+        late: u64,
+    }
+
+    impl StreamStats {
+        fn new(since: Instant) -> Self {
+            Self {
+                since,
+                reports: 0,
+                writing: Duration::ZERO,
+                slowest_write: Duration::ZERO,
+                slowest_wait: Duration::ZERO,
+                late: 0,
+            }
+        }
+
+        fn note(&mut self, waited: Duration, took: Duration) {
+            self.reports = self.reports.saturating_add(1);
+            self.writing = self.writing.saturating_add(took);
+            self.slowest_write = self.slowest_write.max(took);
+            self.slowest_wait = self.slowest_wait.max(waited);
+        }
+
+        fn average_write_ms(&self) -> f64 {
+            self.writing.as_secs_f64() * 1000.0 / f64::from(self.reports.max(1))
+        }
+    }
 
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
@@ -1288,19 +1905,34 @@ mod host {
         fill_states_at(pads, Instant::now(), out);
     }
 
+    /// The thread looking for pads, started once.
+    static STARTED: LazyLock<()> = LazyLock::new(|| {
+        std::thread::spawn(|| {
+            while !RELEASING.load(Ordering::Acquire) {
+                scan();
+                std::thread::sleep(SCAN);
+            }
+        });
+    });
+
+    /// Starts looking for pads before the first [`pads_into`]. The open pads
+    /// carry the trigger effects, the light bar and the rumble, and tell the
+    /// speaker's player a pad came.
+    pub(in super::super) fn watch() {
+        LazyLock::force(&STARTED);
+    }
+
+    /// Whether [`watch`] (or [`pads_into`]) has started looking.
+    #[cfg(test)]
+    pub(in super::super) fn watching() -> bool {
+        LazyLock::get(&STARTED).is_some()
+    }
+
     /// Fills `out` with the open pads' latest states and connection ids, oldest
     /// connection first, without the pads that are silent or yet to report;
     /// the first call starts looking for them.
     pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
-        static STARTED: LazyLock<()> = LazyLock::new(|| {
-            std::thread::spawn(|| {
-                while !RELEASING.load(Ordering::Acquire) {
-                    scan();
-                    std::thread::sleep(SCAN);
-                }
-            });
-        });
-        LazyLock::force(&STARTED);
+        watch();
         let pads = lock();
         fill_states(&pads, out)
     }
@@ -1355,6 +1987,16 @@ mod host {
             }
         }
         true
+    }
+
+    /// A pad was opened: the effects, the notch and the rumble curve turn
+    /// on (`auto`), and the speaker's player looks for its audio. Whether a
+    /// pad was open already.
+    pub(super) fn on_pad_connected() -> bool {
+        let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
+        sync_active_hooks();
+        super::super::haptics::on_playstation_connected();
+        was_connected
     }
 
     /// Removes pad `id` from [`PADS`], updates [`CONNECTED_NOW`], wakes any
@@ -1538,6 +2180,13 @@ mod host {
     /// `false` when it did not go out (the reader then notices a pad that
     /// went away on its own).
     fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
+        write_or_error(handle, event, report).is_ok()
+    }
+
+    /// [`write`], with the Win32 error when the report did not go out:
+    /// `WriteFile`'s own when the driver refused it at once, `WAIT_TIMEOUT`
+    /// when it waited [`WRITE_MS`], or the write's when it failed later.
+    fn write_or_error(handle: HANDLE, event: HANDLE, report: &[u8]) -> Result<(), u32> {
         // SAFETY: plain data; only the event is set.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = event;
@@ -1553,21 +2202,26 @@ mod host {
                 &mut overlapped,
             )
         };
-        // SAFETY: plain query.
-        if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
-            return false;
+        if started == 0 {
+            // SAFETY: plain query, right after the call.
+            let error = unsafe { GetLastError() };
+            if error != ERROR_IO_PENDING {
+                return Err(error);
+            }
         }
         // SAFETY: the write started above.
         if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) } != 0 {
-            return true;
+            return Ok(());
         }
+        // SAFETY: plain query, right after the wait.
+        let error = unsafe { GetLastError() };
         // SAFETY: cancel the write and wait for it to end, so nothing reads
         // the report once we return.
         unsafe {
             CancelIoEx(handle, &overlapped);
             GetOverlappedResult(handle, &overlapped, &mut put, 1);
         }
-        false
+        Err(error)
     }
 
     /// Opens the pads not open yet, each with a reader thread.
@@ -1604,6 +2258,11 @@ mod host {
                     .iter()
                     .any(|(twin, _)| *twin == path)
             {
+                continue;
+            }
+            // SDL has these pads, or will at its next look: a second writer
+            // would fight it, and take the speaker's sounds off the TV.
+            if super::super::sdl::takes_ps_pads() {
                 continue;
             }
             let Some((handle, mut reports, pad, dongle)) = open(&path) else {
@@ -1667,9 +2326,7 @@ mod host {
                 continue;
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
-            let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
-            sync_active_hooks();
-            super::super::haptics::on_playstation_connected();
+            let was_connected = on_pad_connected();
             if !was_connected && enabled() {
                 tracing::info!(
                     "PlayStation pad active: DualSense adaptive triggers, light bar, R2 notch, and PS5 rumble curve enabled"
@@ -1688,7 +2345,8 @@ mod host {
         // If a paired-but-asleep Bluetooth pad was listed at startup without
         // answering, keep `CONNECTED_NOW` synced to actually open pads so Xbox
         // controllers keep their stock rumble curve while no PS pad is awake.
-        let any_open = !lock().is_empty();
+        // One that SDL has open is awake too.
+        let any_open = !lock().is_empty() || super::super::sdl::has_ps_pad();
         if CONNECTED_NOW.swap(any_open, Ordering::AcqRel) != any_open {
             sync_active_hooks();
         }
@@ -1745,10 +2403,51 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut sent_audio_haptics = false;
+        let mut sent_fused = Motors::default();
+        let rumble_v2 = super::env_flag("LARP_DS_RUMBLE_V2");
+        // Where a wired DualSense plays USB channels 1 and 2: the jack, the
+        // pad's own default, until a report selects the speaker; and whether
+        // headphones are in it (from its input reports).
+        let mut sent_path = AudioPath::Jack;
+        let mut headphones = false;
+        let wired_dualsense = kind == Sony::DualSense && !bluetooth;
+        let _speaker = wired_dualsense.then(super::super::haptics::speaker_reader);
         let mut write_failed = false;
+        // A DualSense on Bluetooth gets the haptic sounds as reports of their
+        // own (no audio endpoint there), with the rumble mixed in.
+        let bt = (kind == Sony::DualSense
+            && bluetooth
+            && reports.output >= super::super::bt_haptics::REPORT_LEN
+            && !wrote.is_null()
+            && super::super::haptics::is_hooked()
+            // VODKA: `LARP_DS_BT_HAPTICS=0` leaves the pad on its own rumble.
+            && super::super::haptics::bt_allowed())
+        .then(|| std::sync::Arc::new(BtShared::new(super::super::haptics::bt_id())));
+        let bt_thread = bt.as_ref().and_then(|shared| {
+            let (shared, raw, len) = (shared.clone(), handle as usize, reports.output);
+            std::thread::Builder::new()
+                .name("DualSense Bluetooth haptics".into())
+                .spawn(move || bt_haptics_writer(raw, len, shared))
+                .map_err(|error| tracing::warn!(%error, "could not start the DualSense Bluetooth haptics writer"))
+                .ok()
+        });
+        let bt = if bt_thread.is_some() { bt } else { None };
+        // VODKA: Bluetooth input health for the log (quiet gaps always,
+        // the 5-second window with LARP_HAPTICS_LOG).
+        let mut input = InputWatch::new(Instant::now());
+        // VODKA: the link's check, until it decided (BtShared::ready).
+        let mut link = bt.as_ref().map(|_| super::LinkCheck::new());
+        // Whether the pad's reports leave the actuators to the stream now
+        // (VODKA: only once the link passed its check, and while it keeps up).
+        let audio = || {
+            bt.as_deref()
+                .filter(|s| s.streams() && super::super::haptics::bt_plays(s.id))
+        };
+        let mut sent_audio = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
-        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
+        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output, audio());
         let why = 'pad: loop {
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -1757,28 +2456,123 @@ mod host {
                 break 'pad "no event";
             }
             let wanted = request.speeds();
+            let usb_haptics = wired_dualsense
+                && super::super::haptics::is_streaming()
+                && super::super::haptics::one_wired_reader();
+            // The stream plays this pad's rumble then (#1909).
+            let fused = if usb_haptics { request } else { Motors::default() };
+            if fused != sent_fused {
+                super::super::haptics::set_rumble(fused);
+                sent_fused = fused;
+            }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let streaming = audio();
+            if let Some(shared) = &bt {
+                shared
+                    .rumble
+                    .store((u32::from(wanted.0) << 16) | u32::from(wanted.1), Ordering::Relaxed);
+            }
+            // While a stream plays the rumble (USB audio haptics, #1909, or
+            // the Bluetooth stream, #3351), a new speed needs no report.
+            let need_rumble = !usb_haptics && streaming.is_none() && wanted != sent;
+            let need_mode_switch = usb_haptics != sent_audio_haptics;
+            let wanted_path = if wired_dualsense {
+                audio_path(super::super::haptics::speaker_live(), headphones)
+            } else {
+                AudioPath::Jack
+            };
+            let need_path = wanted_path != sent_path;
+            let need_report = (need_rumble
+                || wanted_triggers != sent_triggers
+                || need_lightbar
+                || need_mode_switch
+                || streaming.is_some() != sent_audio
+                || need_path)
                 && reports.output > 0
-                && !wrote.is_null()
-            {
+                && !wrote.is_null();
+            // VODKA: over Bluetooth, the turn with the haptics writer first
+            // (BtShared::try_turn). Without it within TURN_WAIT the report
+            // waits for the next pass, and nothing is marked sent.
+            let writing = Instant::now();
+            let turn = match bt.as_deref() {
+                Some(shared) if need_report => match shared.try_turn() {
+                    Some(guard) => Some(Some(guard)),
+                    None => {
+                        input.put_off();
+                        Some(None)
+                    }
+                },
+                _ => None,
+            };
+            if need_report && !matches!(turn, Some(None)) {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
+                sent = if usb_haptics { (0, 0) } else { wanted };
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
+                if need_mode_switch {
+                    // VODKA: says which path owns the actuators, for hardware
+                    // checks (the F10 menu has no DualSense rows to show it).
+                    tracing::info!(
+                        pad = kind.name(),
+                        audio_haptics = usb_haptics,
+                        rumble_v2,
+                        "PlayStation pad: {}",
+                        if usb_haptics {
+                            "USB audio haptics owns the actuators; HID rumble flags cleared, title rumble goes to the haptics stream at LARP_HAPTICS_RUMBLE_MIX (0: none)"
+                        } else {
+                            "HID rumble again (USB audio haptics stopped)"
+                        }
+                    );
+                }
+                sent_audio_haptics = usb_haptics;
+                sent_audio = streaming.is_some();
+                let mut report = super::rumble_report_with_options(
                     kind,
                     bluetooth,
                     reports.output,
                     wanted.0,
                     wanted.1,
                     outgoing_triggers,
-                    lightbar,
+                    super::DualSenseOutput {
+                        lightbar,
+                        // Either stream owns the actuators: no rumble bits at
+                        // all, LARP_DS_RUMBLE_V2's valid_flag2 0x04 included
+                        // (`for_audio_haptics` clears only valid_flag0's).
+                        audio_haptics_active: usb_haptics || streaming.is_some(),
+                        rumble_v2,
+                    },
                 );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
+                if need_path {
+                    with_audio_path(&mut report, kind, bluetooth, wanted_path);
+                    sent_path = wanted_path;
+                    tracing::info!(
+                        speaker = wanted_path == AudioPath::Speaker,
+                        headphones,
+                        "PlayStation pad audio: channels 1 and 2 to the {}",
+                        match wanted_path {
+                            AudioPath::Speaker => "speaker",
+                            AudioPath::Jack => "headphone jack",
+                        }
+                    );
+                }
+                // VODKA: in turn with the Bluetooth writer (taken above).
+                let went = if let Some(shared) = bt.as_deref() {
+                    if streaming.is_some() {
+                        super::super::bt_haptics::for_audio_haptics(&mut report, shared.next_seq());
+                    }
+                    let went = write(handle, wrote, &report);
+                    shared.wrote();
+                    went
+                } else {
+                    write(handle, wrote, &report)
+                };
+                drop(turn);
+                if bluetooth {
+                    input.wrote(writing.elapsed());
+                }
+                if !went && !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -1814,9 +2608,13 @@ mod host {
                 };
             }
             loop {
+                // VODKA: while the Bluetooth stream may play, wake after
+                // STALL_MS of silence as well, to stop a stream the link
+                // cannot carry before the player loses the controls.
+                let guarding = bt.as_deref().is_some_and(BtShared::streams);
+                let wait = if guarding { STALL_MS } else { QUIET_MS };
                 // SAFETY: the read started above.
-                let done =
-                    unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, QUIET_MS, 0) };
+                let done = unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, wait, 0) };
                 if done != 0 {
                     if got == 0 {
                         break 'pad "read nothing";
@@ -1839,11 +2637,45 @@ mod host {
                     }
                     break 'pad "exiting";
                 }
+                if guarding {
+                    let silent = input.last.elapsed();
+                    if let Some(shared) = bt.as_deref()
+                        && shared.since_write_ms().is_some_and(|ms| ms < 300)
+                    {
+                        shared.gave_up.store(true, Ordering::Release);
+                        tracing::info!(
+                            silent_ms = silent.as_millis() as u64,
+                            "PlayStation pad over Bluetooth: its input stalled while the HD haptics stream played; this connection goes back to the pad's own rumble"
+                        );
+                    }
+                    if silent < Duration::from_millis(QUIET_MS.into()) {
+                        continue;
+                    }
+                }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 touchpad.reset();
                 set(None, Some(None));
-                if !full_reports(handle, kind, &mut reports.feature) {
+                let asked = Instant::now();
+                let answered = full_reports(handle, kind, &mut reports.feature);
+                if bluetooth {
+                    // VODKA: every silence a player feels, for Bluetooth
+                    // checks (the pad sends hundreds of reports a second).
+                    // SAFETY: plain query, right after the failed call.
+                    let error = if answered { 0 } else { unsafe { GetLastError() } };
+                    let (level, charging) = input.battery.unwrap_or((0xFF, 0xFF));
+                    tracing::info!(
+                        silent_ms = input.last.elapsed().as_millis() as u64,
+                        output_wrote_ms_ago = bt.as_deref().and_then(BtShared::since_write_ms),
+                        probe_ms = asked.elapsed().as_millis() as u64,
+                        answered,
+                        error,
+                        battery_of_10 = level,
+                        charging,
+                        "PlayStation pad over Bluetooth went quiet"
+                    );
+                }
+                if !answered {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
                     unsafe {
@@ -1854,6 +2686,49 @@ mod host {
                 }
             }
             let report = &reports.input[..got as usize];
+            if bluetooth {
+                let now = Instant::now();
+                input.report(now, battery(kind, report, bluetooth));
+                if super::super::haptics::log_enabled() {
+                    input.log_window(now, bt.as_deref());
+                }
+                // VODKA: decide once whether this link can carry the stream.
+                if let (Some(check), Some(shared)) = (link.as_mut(), bt.as_deref()) {
+                    let min = min_link_rate();
+                    match check.report(now, min) {
+                        super::LinkVerdict::Pending => {}
+                        super::LinkVerdict::Fast(rate) => {
+                            link = None;
+                            shared.ready.store(true, Ordering::Release);
+                            tracing::info!(
+                                reports_per_s = rate.round(),
+                                "PlayStation pad over Bluetooth: the link is fast enough for the HD haptics stream"
+                            );
+                        }
+                        super::LinkVerdict::Slow(rate) if super::super::haptics::bt_forced() => {
+                            link = None;
+                            shared.ready.store(true, Ordering::Release);
+                            tracing::info!(
+                                reports_per_s = rate.round(),
+                                min,
+                                "PlayStation pad over Bluetooth: the link looks too slow for the HD haptics stream; streaming anyway (LARP_DS_BT_HAPTICS=1)"
+                            );
+                        }
+                        super::LinkVerdict::Slow(rate) => {
+                            link = None;
+                            shared.gave_up.store(true, Ordering::Release);
+                            tracing::info!(
+                                reports_per_s = rate.round(),
+                                min,
+                                "PlayStation pad over Bluetooth: the link is too slow for the HD haptics stream (its input would drop out); the pad keeps its own rumble. A faster Bluetooth adapter, or USB, plays the haptics"
+                            );
+                        }
+                    }
+                }
+            }
+            if wired_dualsense {
+                headphones = headphones_in(kind, report, bluetooth);
+            }
             // The adapter without a pad: nothing held, and no pad listed.
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
@@ -1901,13 +2776,33 @@ mod host {
                 request = asked;
             }
         };
+        if sent_fused != Motors::default() {
+            super::super::haptics::set_rumble(Motors::default());
+        }
+        // The haptics writer stops before the last reports, and before the
+        // handle it writes to closes.
+        let streamed = audio().is_some();
+        if let Some(shared) = &bt {
+            shared.stop.store(true, Ordering::Release);
+        }
+        if let Some(thread) = bt_thread {
+            let _ = thread.join();
+        }
+        let last_audio = bt.as_deref().filter(|_| streamed);
         if RELEASING.load(Ordering::Acquire) {
             if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
-                let report =
+                let mut report =
                     release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                // Leave the pad as it was found: its jack.
+                if sent_path != AudioPath::Jack {
+                    with_audio_path(&mut report, kind, bluetooth, AudioPath::Jack);
+                }
+                if let Some(shared) = last_audio {
+                    super::super::bt_haptics::for_audio_haptics(&mut report, shared.next_seq());
+                }
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -1919,7 +2814,7 @@ mod host {
         );
         // Release adaptive triggers before closing the HID handle so resistance
         // does not stick until the pad is power-cycled (#1285).
-        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
+        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output, last_audio);
         on_pad_disconnected(id);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
@@ -1934,12 +2829,15 @@ mod host {
 
     /// Writes DualSense `effect_off` (mode `0x05`) on both triggers. No-op for
     /// DualShock 4 or when output reports / write event are unavailable.
+    /// `audio`: the pad's Bluetooth haptics stream, while it plays (the
+    /// report then leaves the actuators to it).
     fn release_adaptive_triggers(
         handle: HANDLE,
         wrote: HANDLE,
         kind: Sony,
         bluetooth: bool,
         output_len: usize,
+        audio: Option<&BtShared>,
     ) {
         if kind != Sony::DualSense || output_len == 0 || wrote.is_null() {
             return;
@@ -1948,8 +2846,19 @@ mod host {
             left: effect_off(),
             right: effect_off(),
         };
-        let report = rumble_report_with_lightbar(kind, bluetooth, output_len, 0, 0, off, None);
-        if !write(handle, wrote, &report) {
+        let mut report = rumble_report_with_lightbar(kind, bluetooth, output_len, 0, 0, off, None);
+        // VODKA: in turn with the Bluetooth writer, which may still run when
+        // this is the first report of a connection.
+        let went = if let Some(shared) = audio {
+            let _turn = shared.turn();
+            super::super::bt_haptics::for_audio_haptics(&mut report, shared.next_seq());
+            let went = write(handle, wrote, &report);
+            shared.wrote();
+            went
+        } else {
+            write(handle, wrote, &report)
+        };
+        if !went {
             tracing::debug!(
                 pad = kind.name(),
                 bluetooth,
@@ -2071,6 +2980,15 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// The pads are looked for before anything reads them: the trigger
+    /// effects and the speaker need them open.
+    #[cfg(windows)]
+    #[test]
+    fn pads_are_watched_without_being_read() {
+        super::watch();
+        assert!(super::watching());
+    }
+
     /// An effect the title keeps on one trigger leaves the other trigger
     /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
     #[test]
@@ -2110,6 +3028,142 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_speaker_path_report_selects_the_pad_speaker_like_linux() {
+        let mut r = release_report(Sony::DualSense, false, 48, false);
+        let before = r.clone();
+        with_audio_path(&mut r, Sony::DualSense, false, AudioPath::Speaker);
+        // valid_flag0: audio control (0x80) and speaker volume (0x20), on
+        // top of what the report already carried.
+        assert_eq!(r[1], before[1] | 0x80 | 0x20);
+        assert_eq!(r[1 + 5], 0x64, "speaker volume");
+        assert_eq!(r[1 + 7], 0x30, "audio_control: output path 3");
+        // valid_flag1: audio_control2, with the speaker preamp at 2.
+        assert_eq!(r[2], before[2] | 0x80);
+        assert_eq!(r[1 + 37], 0x02);
+        // Motors and trigger effects untouched.
+        assert_eq!(&r[3..5], &before[3..5]);
+        assert_eq!(&r[11..33], &before[11..33]);
+    }
+
+    #[test]
+    fn the_jack_path_report_puts_the_pad_back_to_its_default() {
+        let mut r = release_report(Sony::DualSense, false, 48, false);
+        with_audio_path(&mut r, Sony::DualSense, false, AudioPath::Speaker);
+        let mut back = release_report(Sony::DualSense, false, 48, false);
+        with_audio_path(&mut back, Sony::DualSense, false, AudioPath::Jack);
+        assert_eq!(back[1] & 0x80, 0x80, "audio control applied");
+        assert_eq!(back[1] & 0x20, 0, "speaker volume not touched");
+        assert_eq!(back[1 + 7], 0, "audio_control: output path 0");
+        assert_eq!(back[2] & 0x80, 0);
+    }
+
+    #[test]
+    fn only_a_wired_dualsense_report_gets_an_audio_path() {
+        for (pad, bluetooth, length) in [
+            (Sony::DualSense, true, 547),
+            (Sony::DualShock4, false, 32),
+            (Sony::DualShock4, true, 547),
+        ] {
+            let before = release_report(pad, bluetooth, length, false);
+            let mut r = before.clone();
+            with_audio_path(&mut r, pad, bluetooth, AudioPath::Speaker);
+            assert_eq!(r, before, "{pad:?} bluetooth={bluetooth}");
+        }
+        // A USB report too short to carry audio_control2 is left alone.
+        let mut short = vec![0x02; 32];
+        with_audio_path(&mut short, Sony::DualSense, false, AudioPath::Speaker);
+        assert_eq!(short, vec![0x02; 32]);
+    }
+
+    #[test]
+    fn headphones_in_the_pad_keep_its_jack() {
+        let mut usb = vec![0u8; 64];
+        usb[0] = 0x01;
+        assert!(!headphones_in(Sony::DualSense, &usb, false));
+        usb[54] = 0x01;
+        assert!(headphones_in(Sony::DualSense, &usb, false));
+        let mut bt = vec![0u8; 78];
+        bt[0] = 0x31;
+        bt[55] = 0x03;
+        assert!(headphones_in(Sony::DualSense, &bt, true));
+        // Not a DualSense status: never headphones.
+        assert!(!headphones_in(Sony::DualShock4, &usb, false));
+        assert!(!headphones_in(Sony::DualSense, &usb[..40], false));
+
+        assert_eq!(audio_path(true, false), AudioPath::Speaker);
+        assert_eq!(audio_path(true, true), AudioPath::Jack);
+        assert_eq!(audio_path(false, false), AudioPath::Jack);
+    }
+
+    #[test]
+    fn the_battery_is_read_where_each_link_puts_it() {
+        let mut usb = vec![0u8; 64];
+        usb[0] = 0x01;
+        usb[53] = 0x17; // charging, level 7
+        assert_eq!(battery(Sony::DualSense, &usb, false), Some((7, 1)));
+        let mut bt = vec![0u8; 78];
+        bt[0] = 0x31;
+        bt[54] = 0x09; // on battery, level 9
+        assert_eq!(battery(Sony::DualSense, &bt, true), Some((9, 0)));
+        // The wrong report for the link, another pad, or too short: unknown.
+        assert_eq!(battery(Sony::DualSense, &usb, true), None);
+        assert_eq!(battery(Sony::DualShock4, &usb, false), None);
+        assert_eq!(battery(Sony::DualSense, &bt[..40], true), None);
+    }
+
+    #[test]
+    fn a_slow_bluetooth_link_keeps_the_pad_on_its_own_rumble() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let run = |every: Duration| {
+            let mut check = LinkCheck::new();
+            let mut at = t0;
+            loop {
+                match check.report(at, LinkCheck::MIN_RATE) {
+                    LinkVerdict::Pending => at += every,
+                    verdict => return (verdict, at - t0),
+                }
+            }
+        };
+        // A good link: a report every 4 ms, 250 a second.
+        let (verdict, took) = run(Duration::from_millis(4));
+        assert!(matches!(verdict, LinkVerdict::Fast(rate) if (rate - 250.0).abs() < 1.0), "{verdict:?}");
+        assert!(took >= LinkCheck::SPAN && took < LinkCheck::SPAN + Duration::from_millis(10));
+        // The adapter seen on 11.12.2026: one every ~30 ms, 33 a second.
+        let (verdict, _) = run(Duration::from_millis(30));
+        assert!(matches!(verdict, LinkVerdict::Slow(rate) if (rate - 33.3).abs() < 1.0), "{verdict:?}");
+        // Nothing is decided before the span, however fast the reports come.
+        let mut check = LinkCheck::new();
+        for i in 0..1000 {
+            assert_eq!(check.report(t0 + Duration::from_micros(i), 100.0), LinkVerdict::Pending);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_late_bluetooth_stream_does_not_catch_up_in_a_burst() {
+        use std::time::{Duration, Instant};
+        let period = Duration::from_nanos(super::super::bt_haptics::PERIOD_NS);
+        let t0 = Instant::now();
+        // On time: the next slot follows the last one exactly.
+        assert_eq!(super::host::next_slot(t0, t0, period), (t0 + period, false));
+        assert_eq!(
+            super::host::next_slot(t0, t0 + period / 2, period),
+            (t0 + period, false)
+        );
+        // A write that took three periods: one period from now, not three
+        // reports back to back to make up the missed slots.
+        let now = t0 + period * 3;
+        let (next, late) = super::host::next_slot(t0, now, period);
+        assert!(late);
+        assert_eq!(next, now + period);
+        // Each following report then keeps a full period's distance.
+        let (after, late) = super::host::next_slot(next, next, period);
+        assert!(!late);
+        assert_eq!(after - next, period);
+    }
 
     #[test]
     fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {
@@ -2342,9 +3396,38 @@ mod tests {
 
     #[test]
     fn rumble_reports_put_the_motors_where_sony_reads_them() {
-        let r = rumble_report(Sony::DualSense, false, 48, 0xFF00, 0x8000, Triggers::default());
+        // DualSense default HID fallback keeps stock v1 rumble (valid_flag0 = 0x03)
+        // when non-zero motors are requested without audio haptics, while always
+        // sizing USB output reports to at least 48 bytes so valid_flag2 fits.
+        let r = rumble_report(
+            Sony::DualSense,
+            false,
+            32,
+            0xFF00,
+            0x8000,
+            Triggers::default(),
+        );
         assert_eq!(r.len(), 48);
-        assert_eq!(&r[..5], &[0x02, 0x03, 0x00, 0x80, 0xFF]);
+        assert_eq!(&r[..5], &[0x02, 0x03, 0x40, 0x80, 0xFF]); // 0x40: full motor power (#3116)
+        assert_eq!(r[1 + 38] & 0x04, 0x00);
+
+        // Opt-in firmware >= 2.24 v2 mode (LARP_DS_RUMBLE_V2=1) sets
+        // valid_flag0 = 0x02 and valid_flag2 = 0x04 (COMPATIBLE_VIBRATION2).
+        let r_v2 = rumble_report_with_options(
+            Sony::DualSense,
+            false,
+            48,
+            0xFF00,
+            0x8000,
+            Triggers::default(),
+            DualSenseOutput {
+                rumble_v2: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(&r_v2[..5], &[0x02, 0x02, 0x40, 0x80, 0xFF]);
+        assert_eq!(r_v2[1 + 38] & 0x04, 0x04);
+
         let r = rumble_report(Sony::DualShock4, false, 32, 0x1000, 0x2000, Triggers::default());
         assert_eq!(r.len(), 32);
         assert_eq!(&r[..6], &[0x05, 0x01, 0x00, 0x00, 0x20, 0x10]);
@@ -2360,9 +3443,25 @@ mod tests {
             }
         }
         let r = rumble_report(Sony::DualSense, true, 547, 0xFFFF, 0, Triggers::default());
-        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x03, 0x00, 0x00, 0xFF]);
+        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x03, 0x40, 0x00, 0xFF]);
+        assert_eq!(r[3 + 38] & 0x04, 0x00);
         let r = rumble_report(Sony::DualShock4, true, 547, 0xFFFF, 0, Triggers::default());
         assert_eq!(&r[..8], &[0x11, 0xC0, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn dualsense_reports_set_full_motor_power() {
+        let usb = rumble_report(Sony::DualSense, false, 48, 0, 0, Triggers::default());
+        assert_eq!(usb[2] & 0x40, 0x40);
+        assert_eq!(usb[37], 0);
+        let bt = rumble_report(Sony::DualSense, true, 78, 0, 0, Triggers::default());
+        assert_eq!(bt[4] & 0x40, 0x40);
+        assert_eq!(bt[39], 0);
+        let crc = crc32(&[&[0xA2], &bt[..74]]);
+        assert_eq!(&bt[74..78], &crc.to_le_bytes());
+        // DualShock 4 reports carry no such field.
+        let ds4 = rumble_report(Sony::DualShock4, false, 32, 0, 0, Triggers::default());
+        assert!(ds4.iter().skip(1).all(|&b| b == 0 || b == 0x01));
     }
 
     #[test]
@@ -2371,15 +3470,19 @@ mod tests {
             right: [0x06, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             left: [0x03, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
         };
+        // With zero rumble, valid_flag0 keeps bits 0/1 cleared so USB audio haptics
+        // are never silenced while updating adaptive triggers.
         let r = rumble_report(Sony::DualSense, false, 48, 0, 0, triggers);
-        assert_eq!(r[1], 0x03 | 0x04 | 0x08);
+        assert_eq!(r[1], 0x04 | 0x08);
+        assert_eq!(r[1 + 38] & 0x04, 0);
         assert_eq!(&r[11..22], &triggers.right);
         assert_eq!(&r[22..33], &triggers.left);
 
         // Bluetooth moves the shared part three bytes in, so the effects do
         // too.
         let r = rumble_report(Sony::DualSense, true, 547, 0, 0, triggers);
-        assert_eq!(r[3], 0x03 | 0x04 | 0x08);
+        assert_eq!(r[3], 0x04 | 0x08);
+        assert_eq!(r[3 + 38] & 0x04, 0);
         assert_eq!(&r[13..24], &triggers.right);
         assert_eq!(&r[24..35], &triggers.left);
 
@@ -2387,6 +3490,67 @@ mod tests {
         let r = rumble_report(Sony::DualShock4, false, 32, 0, 0, triggers);
         assert_eq!(r[1], 0x01);
         assert!(r[2..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn audio_haptics_mode_keeps_hid_rumble_flags_clear_while_preserving_triggers_and_lightbar() {
+        let triggers = Triggers {
+            right: [0x21, 0xFF, 0x03, 0, 0, 0, 0, 0, 0, 0, 0],
+            left: [0u8; 11],
+        };
+        // Even with non-zero motor speeds passed in, audio_haptics_active keeps
+        // HID rumble flags (valid_flag0 0x01/0x02 and valid_flag2 0x04) cleared
+        // so DualSense USB ch 3-4 stay unmuted, while delivering triggers and
+        // lightbar and leaving power_save_control (valid_flag1 0x02) untouched.
+        let r = rumble_report_with_options(
+            Sony::DualSense,
+            false,
+            48,
+            0xFFFF,
+            0xFFFF,
+            triggers,
+            DualSenseOutput {
+                lightbar: Some([0x10, 0x20, 0x30]),
+                audio_haptics_active: true,
+                rumble_v2: true,
+            },
+        );
+        assert_eq!(r[0], 0x02);
+        assert_eq!(r[1], 0x04); // right trigger only — no 0x01 or 0x02
+        assert_eq!(r[2], 0x04 | 0x40); // lightbar and full motor power (#3116) — no power_save_control bit
+        assert_eq!((r[3], r[4]), (0, 0)); // motors zeroed
+        assert_eq!(r[1 + 38], 0x02); // lightbar setup only — no 0x04 vibration v2
+        assert_eq!(&r[11..22], &triggers.right);
+        assert_eq!(&r[45..48], &[0x10, 0x20, 0x30]);
+    }
+
+    /// VODKA stack (#1909 + #3351): while a Bluetooth pad's 0x32 stream owns
+    /// the actuators, its 0x31 reports are built as `audio_haptics_active`,
+    /// so `LARP_DS_RUMBLE_V2`'s valid_flag2 bit (which `for_audio_haptics`
+    /// does not clear) stays off too.
+    #[test]
+    fn a_bluetooth_report_beside_the_0x32_stream_carries_no_rumble_v2_bit() {
+        let mut r = rumble_report_with_options(
+            Sony::DualSense,
+            true,
+            547,
+            0xFFFF,
+            0x8000,
+            Triggers::default(),
+            DualSenseOutput {
+                audio_haptics_active: true,
+                rumble_v2: true,
+                ..Default::default()
+            },
+        );
+        super::super::bt_haptics::for_audio_haptics(&mut r, 5);
+        assert_eq!(r[0], 0x31);
+        assert_eq!(r[1], 5 << 4, "the stream's sequence");
+        assert_eq!(r[3] & 0x03, 0, "no rumble emulation");
+        assert_eq!(r[3 + 38] & 0x04, 0, "no COMPATIBLE_VIBRATION2");
+        assert_eq!((r[5], r[6]), (0, 0), "motors still");
+        let crc = crc32(&[&[0xA2], &r[..74]]);
+        assert_eq!(&r[74..78], &crc.to_le_bytes());
     }
 
     #[test]
@@ -2551,7 +3715,9 @@ mod tests {
     fn exit_release_report_releases_both_triggers_and_stops_motors() {
         let usb = release_report(Sony::DualSense, false, 48, false);
         assert_eq!(usb[0], 0x02);
-        assert_eq!(usb[1], 0x03 | 0x04 | 0x08);
+        // Rumble bits (0x01/0x02) cleared to stop motors and keep USB audio haptics enabled.
+        assert_eq!(usb[1], 0x04 | 0x08);
+        assert_eq!(usb[1 + 38] & 0x04, 0);
         assert_eq!(usb[2] & 0x04, 0); // lightbar untouched
         assert_eq!((usb[3], usb[4]), (0, 0)); // motors off
         assert_eq!(&usb[11..22], &effect_off()); // R2 off (0x05)
@@ -2559,7 +3725,8 @@ mod tests {
 
         let bt = release_report(Sony::DualSense, true, 547, true);
         assert_eq!(bt[0], 0x31);
-        assert_eq!(bt[3], 0x03 | 0x04 | 0x08);
+        assert_eq!(bt[3], 0x04 | 0x08);
+        assert_eq!(bt[3 + 38] & 0x04, 0);
         assert_eq!(bt[4] & 0x04, 0x04); // lightbar reset requested
         assert_eq!((bt[5], bt[6]), (0, 0));
         assert_eq!(&bt[13..24], &effect_off());
@@ -2662,6 +3829,48 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(title_presets::LIGHTBAR_RED);
         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+    }
+
+    /// A DualSense plugged in after start turns the effects on, and pulling
+    /// the last one out turns them off again, with no restart (`auto`).
+    #[cfg(windows)]
+    #[test]
+    fn the_effects_follow_a_pad_plugged_in_and_pulled_out() {
+        use std::sync::atomic::Ordering;
+
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CONNECTED_NOW.store(false, Ordering::Release);
+                host::on_pad_disconnected(42);
+                sync_active_hooks();
+                clear_effects();
+                super::super::haptics::reset_for_test();
+            }
+        }
+        let _reset = Reset;
+        if trigger_setting() != TriggerSetting::Auto || mode() == Mode::Off {
+            return; // the environment asked for a fixed setting
+        }
+        CONNECTED_NOW.store(false, Ordering::Release);
+        assert!(!enabled(), "no pad: standby");
+
+        host::insert_test_pad(41, false);
+        host::on_pad_connected();
+        assert!(super::connected_now());
+        assert!(enabled(), "plugged in: the effects go to the pad");
+
+        host::on_pad_disconnected(41);
+        assert!(!super::connected_now());
+        assert!(!enabled(), "pulled out: standby again");
+        assert_eq!(triggers(), Triggers::default(), "nothing kept for the next pad");
+
+        host::insert_test_pad(42, false);
+        host::on_pad_connected();
+        assert!(enabled(), "plugged in again");
     }
 
     #[cfg(windows)]

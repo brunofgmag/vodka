@@ -113,9 +113,36 @@ pub struct LaunchOptions {
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
     pub ds_haptics: bool,
+    /// Haptics gain in dB (`LARP_HAPTICS_GAIN_DB`); `None` leaves the runtime's +20 dB.
+    #[serde(deserialize_with = "lenient_whole_number")]
+    pub ds_haptics_gain: Option<i32>,
+    /// Title rumble in the USB haptics stream, in percent (`LARP_HAPTICS_RUMBLE_MIX` / 100).
+    #[serde(deserialize_with = "lenient_whole_number")]
+    pub ds_rumble_mix: Option<i32>,
+    pub ds_bt_haptics: bool,
+    pub ds_ps5_layers: bool,
+    pub ds_full_power: bool,
+    pub ds_speaker: bool,
+    /// Pad speaker gain in dB (`LARP_DS_SPEAKER_GAIN_DB`); `None` leaves 0 dB.
+    #[serde(deserialize_with = "lenient_whole_number")]
+    pub ds_speaker_gain: Option<i32>,
+    pub ds_police_radio: bool,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+}
+
+/// A DualSense number (dB or %) from launcher-config.json, where a person may
+/// type one by hand: `null` is unset, a whole number is taken as it is, a
+/// fraction (`12.5`) is rounded, and one past `i32` saturates, so `validate()`
+/// reports the row's range instead of the whole file failing to load (and
+/// being replaced with the defaults at the next save). Other types still fail.
+fn lenient_whole_number<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // `as` saturates; JSON has no NaN or infinity.
+    Ok(Option::<f64>::deserialize(deserializer)?.map(|value| value.round() as i32))
 }
 
 impl Default for LaunchOptions {
@@ -153,6 +180,14 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
+            ds_haptics_gain: None,
+            ds_rumble_mix: None,
+            ds_bt_haptics: true,
+            ds_ps5_layers: true,
+            ds_full_power: true,
+            ds_speaker: true,
+            ds_speaker_gain: None,
+            ds_police_radio: true,
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
@@ -367,6 +402,17 @@ impl Config {
                 .is_none_or(|amount| amount <= (u64::MAX >> 30)),
             "DirectStorage cache cap is too large"
         );
+        // DualSense numbers (`None` = the runtime's default).
+        for (label, value, min, max, unit) in [
+            ("Haptics Intensity", options.ds_haptics_gain, 0, 24, "dB"),
+            ("Rumble in Haptics", options.ds_rumble_mix, 0, 150, "%"),
+            ("Speaker Volume", options.ds_speaker_gain, -24, 6, "dB"),
+        ] {
+            ensure!(
+                value.is_none_or(|amount| (min..=max).contains(&amount)),
+                "{label} must be between {min} and {max} {unit}"
+            );
+        }
         ensure!(
             matches!(
                 self.theme.preset.as_str(),
@@ -639,6 +685,138 @@ mod tests {
     }
 
     #[test]
+    fn dualsense_options_default_on_in_old_configs_and_validate_ranges() {
+        // A config saved before these options existed: every new toggle on,
+        // every new number unset (the runtime's own default).
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch": {"dsHaptics": false, "dsLightbar": "red"}}"#)
+                .unwrap();
+        let launch = &config.launch;
+        assert!(!launch.ds_haptics);
+        assert!(launch.ds_bt_haptics && launch.ds_ps5_layers && launch.ds_full_power);
+        assert!(launch.ds_speaker && launch.ds_police_radio);
+        assert_eq!(
+            (
+                launch.ds_haptics_gain,
+                launch.ds_rumble_mix,
+                launch.ds_speaker_gain
+            ),
+            (None, None, None)
+        );
+        config.validate().unwrap();
+
+        for (gain, mix, speaker) in [(0, 0, -24), (24, 150, 6), (20, 65, 0)] {
+            config.launch.ds_haptics_gain = Some(gain);
+            config.launch.ds_rumble_mix = Some(mix);
+            config.launch.ds_speaker_gain = Some(speaker);
+            config.validate().unwrap();
+        }
+        config.launch.ds_haptics_gain = Some(25);
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Haptics Intensity must be between 0 and 24 dB"
+        );
+        config.launch.ds_haptics_gain = Some(-1);
+        assert!(config.validate().is_err());
+        config.launch.ds_haptics_gain = None;
+        config.launch.ds_rumble_mix = Some(151);
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Rumble in Haptics must be between 0 and 150 %"
+        );
+        config.launch.ds_rumble_mix = Some(-1);
+        assert!(config.validate().is_err());
+        config.launch.ds_rumble_mix = None;
+        config.launch.ds_speaker_gain = Some(7);
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "Speaker Volume must be between -24 and 6 dB"
+        );
+        config.launch.ds_speaker_gain = Some(-25);
+        assert!(config.validate().is_err());
+
+        // (an out-of-range number still loads, so the launcher can show and fix it)
+        let loaded: Config =
+            serde_json::from_str(r#"{"launch": {"dsRumbleMix": 400, "dsSpeakerGain": -30}}"#)
+                .unwrap();
+        assert_eq!(loaded.launch.ds_rumble_mix, Some(400));
+        assert!(loaded.validate().is_err());
+    }
+
+    #[test]
+    fn dualsense_options_keep_their_json_names() {
+        // The names types.ts uses; a drifted one would be dropped by
+        // `serde(default)` without an error.
+        let config: Config = serde_json::from_str(
+            r#"{"launch": {"dsPs5Layers": false, "dsHapticsGain": 12, "dsRumbleMix": 0,
+                "dsSpeakerGain": -6, "dsBtHaptics": false, "dsFullPower": false,
+                "dsSpeaker": false, "dsPoliceRadio": false}}"#,
+        )
+        .unwrap();
+        let launch = &config.launch;
+        assert_eq!(
+            (
+                launch.ds_haptics_gain,
+                launch.ds_rumble_mix,
+                launch.ds_speaker_gain
+            ),
+            (Some(12), Some(0), Some(-6))
+        );
+        assert!(!launch.ds_ps5_layers);
+        assert!(!launch.ds_bt_haptics);
+        assert!(!launch.ds_full_power);
+        assert!(!launch.ds_speaker);
+        assert!(!launch.ds_police_radio);
+        // And the names they are saved under.
+        let saved = serde_json::to_value(launch).unwrap();
+        for key in [
+            "dsHapticsGain",
+            "dsRumbleMix",
+            "dsBtHaptics",
+            "dsPs5Layers",
+            "dsFullPower",
+            "dsSpeaker",
+            "dsSpeakerGain",
+            "dsPoliceRadio",
+        ] {
+            assert!(saved.get(key).is_some(), "{key} is not saved");
+        }
+    }
+
+    #[test]
+    fn dualsense_numbers_typed_by_hand_still_load() {
+        let loaded: Config = serde_json::from_str(
+            r#"{"launch": {"dsHapticsGain": 12.5, "dsRumbleMix": null, "dsSpeakerGain": -6.4}}"#,
+        )
+        .unwrap();
+        let launch = &loaded.launch;
+        assert_eq!(
+            (
+                launch.ds_haptics_gain,
+                launch.ds_rumble_mix,
+                launch.ds_speaker_gain
+            ),
+            (Some(13), None, Some(-6))
+        );
+        loaded.validate().unwrap();
+
+        // Past i32: loads saturated, and validate() names the range.
+        let loaded: Config =
+            serde_json::from_str(r#"{"launch": {"dsHapticsGain": 1e12, "dsRumbleMix": 20}}"#)
+                .unwrap();
+        assert_eq!(loaded.launch.ds_haptics_gain, Some(i32::MAX));
+        assert_eq!(loaded.launch.ds_rumble_mix, Some(20));
+        assert_eq!(loaded.launch.ds_speaker_gain, None);
+        assert_eq!(
+            loaded.validate().unwrap_err().to_string(),
+            "Haptics Intensity must be between 0 and 24 dB"
+        );
+
+        // Not a number at all: still an error, as for every other field.
+        assert!(serde_json::from_str::<Config>(r#"{"launch": {"dsHapticsGain": "20"}}"#).is_err());
+    }
+
+    #[test]
     fn loads_a_config_saved_with_a_utf8_bom() {
         // Windows PowerShell and older Notepad write UTF-8 with a byte order mark.
         let dir = tempfile::tempdir().unwrap();
@@ -685,6 +863,9 @@ mod tests {
         let mut config = Config::initial(dir.path());
         config.launch.resolution = "2560x1440".into();
         config.launch.card_budget = Some(6144);
+        config.launch.ds_speaker = false;
+        config.launch.ds_rumble_mix = Some(80);
+        config.launch.ds_speaker_gain = Some(-6);
         config.theme.preset = "paper".into();
         config
             .theme

@@ -564,6 +564,14 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.ds_haptics = false;
     launch.ds_trigger_strength = "weak".into();
     launch.ds_lightbar = "off".into();
+    launch.ds_haptics_gain = Some(12);
+    launch.ds_rumble_mix = Some(0);
+    launch.ds_bt_haptics = false;
+    launch.ds_ps5_layers = false;
+    launch.ds_full_power = false;
+    launch.ds_speaker = false;
+    launch.ds_speaker_gain = Some(-6);
+    launch.ds_police_radio = false;
     launch.mip_bias = Some(-0.5);
     launch.kept_mips_mb = Some(1024);
     launch.dstorage_cache_gb = Some(4);
@@ -584,6 +592,18 @@ fn every_key_prepare_command_sets_is_managed() {
         "LARP_D3D12_DRED",
         "LARP_DUALSENSE",
         "LARP_DS_SDL",
+        "LARP_DS_TRIGGERS",
+        "LARP_DS_HAPTICS",
+        "LARP_DS_TRIGGER_STRENGTH",
+        "LARP_DS_LIGHTBAR",
+        "LARP_HAPTICS_GAIN_DB",
+        "LARP_HAPTICS_RUMBLE_MIX",
+        "LARP_DS_BT_HAPTICS",
+        "LARP_HAPTICS_PS5_LAYERS",
+        "LARP_DS_FULL_POWER",
+        "LARP_DS_SPEAKER",
+        "LARP_DS_SPEAKER_GAIN_DB",
+        "LARP_DS_POLICE_RADIO",
     ] {
         assert!(
             set.iter().any(|k| k == key),
@@ -599,6 +619,97 @@ fn every_key_prepare_command_sets_is_managed() {
             "{key} is set by prepare_command but not managed"
         );
     }
+}
+
+#[test]
+fn dualsense_options_set_the_runtime_values() {
+    const KEYS: [&str; 8] = [
+        "LARP_HAPTICS_GAIN_DB",
+        "LARP_HAPTICS_RUMBLE_MIX",
+        "LARP_DS_BT_HAPTICS",
+        "LARP_HAPTICS_PS5_LAYERS",
+        "LARP_DS_FULL_POWER",
+        "LARP_DS_SPEAKER",
+        "LARP_DS_SPEAKER_GAIN_DB",
+        "LARP_DS_POLICE_RADIO",
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("launcher");
+    let game = temp.path().join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join(GAME_EXE), b"exe").unwrap();
+    let mut config = Config {
+        paths: config::Paths {
+            game_dir: game,
+            larp_exe: root.join("vodka.exe"),
+            data_dir: temp.path().join("data"),
+            cache_dir: temp.path().join("cache"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // What a launch sets for `key`: `None` when it is not set (a key removed from
+    // the launcher's own environment shows as `(key, None)`).
+    fn value(child: &Command, key: &str) -> Option<String> {
+        child
+            .get_envs()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+    }
+
+    // Defaults: nothing, so the runtime's own defaults apply (20 dB, 0.65, on, 0 dB).
+    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    for key in KEYS {
+        assert_eq!(value(&child, key), None, "{key} set by default");
+    }
+    assert_eq!(value(&child, "LARP_DS_HAPTICS"), None);
+
+    let launch = &mut config.launch;
+    launch.ds_haptics_gain = Some(20);
+    launch.ds_rumble_mix = Some(65);
+    launch.ds_speaker_gain = Some(-24);
+    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    assert_eq!(value(&child, "LARP_HAPTICS_GAIN_DB").as_deref(), Some("20"));
+    assert_eq!(value(&child, "LARP_HAPTICS_RUMBLE_MIX").as_deref(), Some("0.65"));
+    assert_eq!(value(&child, "LARP_DS_SPEAKER_GAIN_DB").as_deref(), Some("-24"));
+    for key in &KEYS[2..6] {
+        assert_eq!(value(&child, key), None, "{key} set while on");
+    }
+    assert_eq!(value(&child, "LARP_DS_POLICE_RADIO"), None);
+
+    for (percent, text) in [(0, "0.00"), (5, "0.05"), (100, "1.00"), (150, "1.50")] {
+        config.launch.ds_rumble_mix = Some(percent);
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(value(&child, "LARP_HAPTICS_RUMBLE_MIX").as_deref(), Some(text));
+    }
+
+    let launch = &mut config.launch;
+    launch.ds_haptics_gain = Some(0);
+    launch.ds_speaker_gain = Some(6);
+    launch.ds_bt_haptics = false;
+    launch.ds_ps5_layers = false;
+    launch.ds_full_power = false;
+    launch.ds_speaker = false;
+    launch.ds_police_radio = false;
+    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    assert_eq!(value(&child, "LARP_HAPTICS_GAIN_DB").as_deref(), Some("0"));
+    assert_eq!(value(&child, "LARP_DS_SPEAKER_GAIN_DB").as_deref(), Some("6"));
+    for key in [
+        "LARP_DS_BT_HAPTICS",
+        "LARP_HAPTICS_PS5_LAYERS",
+        "LARP_DS_FULL_POWER",
+        "LARP_DS_SPEAKER",
+        "LARP_DS_POLICE_RADIO",
+    ] {
+        assert_eq!(value(&child, key).as_deref(), Some("0"), "{key} when off");
+    }
+    // (the haptics toggle does not gate them: the runtime ignores them when it is off)
+    config.launch.ds_haptics = false;
+    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    assert_eq!(value(&child, "LARP_DS_HAPTICS").as_deref(), Some("0"));
+    assert_eq!(value(&child, "LARP_DS_SPEAKER").as_deref(), Some("0"));
+    assert_eq!(value(&child, "LARP_HAPTICS_GAIN_DB").as_deref(), Some("0"));
 }
 
 #[test]
@@ -669,6 +780,10 @@ fn unmanaged_larp_overrides_pass_through() {
         "LARP_SHADER_OPT",
         "LARP_NO_MODS",
         "LARP_WARP",
+        // DualSense debug and the temporary rumble switch stay the user's own.
+        "LARP_DS_RUMBLE_V2",
+        "LARP_HAPTICS_LOG",
+        "LARP_HAPTICS_LEVEL_DB",
         "LARP_D3D12_DRED",
     ] {
         assert!(

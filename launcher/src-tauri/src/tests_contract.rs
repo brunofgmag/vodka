@@ -88,7 +88,10 @@ fn empty_config_has_the_windows_wire_defaults() {
             "allowTearing": true, "vsync": false, "asyncCompute": true,
             "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
-            "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
+            "dsLightbar": "dynamic", "dsHaptics": true,
+            "dsHapticsGain": null, "dsRumbleMix": null, "dsBtHaptics": true, "dsPs5Layers": true,
+            "dsFullPower": true, "dsSpeaker": true, "dsSpeakerGain": null, "dsPoliceRadio": true,
+            "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
         }
     }"#,

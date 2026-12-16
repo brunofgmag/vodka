@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod bt_haptics;
 mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
@@ -198,7 +199,20 @@ pub fn install_dualsense_triggers() {
     {
         playstation::install_hook();
         haptics::install();
+        // larpcity/larp #3116: look for PlayStation pads from the start, so
+        // that a pad plugged in later turns the effects, light bar, haptics
+        // and pad speaker on, and the speaker path is switched. Not when SDL
+        // is to have them (`LARP_DS_SDL=1`): two would write to one pad.
+        if sdl::ps_pads_to_hid() {
+            playstation::watch();
+        }
     }
+}
+
+/// Whether a PlayStation pad is open now (no device listing: cheap enough
+/// for every file the title opens).
+pub fn playstation_pad_open() -> bool {
+    playstation::connected_now()
 }
 
 /// Stops rumble and releases DualSense adaptive triggers on all open

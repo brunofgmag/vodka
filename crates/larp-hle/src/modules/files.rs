@@ -195,7 +195,12 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    let host = translate(path_slice);
+    let mut host = translate(path_slice);
+    // The settings menu's controller picture follows the pad.
+    let opened = host.as_deref().map_or(path_slice, |h| &h[..h.len() - 1]);
+    if let Some(variant) = super::pad_picture::redirect(opened) {
+        host = Some(variant);
+    }
     trace(path_slice, host.as_deref());
     Wide(path, host)
 }

@@ -180,14 +180,22 @@ test('rendering thread choices save numeric overrides and return to Auto', async
 test('PlayStation input uses one localized select and preserves effects while SDL is selected', async () => {
   const [input, ...effects] = dualsenseFields
   assert.equal(input, 'dsInput')
-  assert.deepEqual(effects, ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics'])
+  assert.deepEqual(effects, [
+    'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsFullPower', 'dsHaptics', 'dsHapticsGain', 'dsRumbleMix',
+    'dsBtHaptics', 'dsPs5Layers', 'dsSpeaker', 'dsSpeakerGain', 'dsPoliceRadio',
+  ])
+  // SDL keeps the pad from the reader that applies these.
+  const readerOnly = ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsFullPower', 'dsBtHaptics', 'dsSpeaker',
+    'dsSpeakerGain', 'dsPoliceRadio']
+  const needHaptics = ['dsHapticsGain', 'dsRumbleMix', 'dsBtHaptics', 'dsPs5Layers', 'dsSpeaker', 'dsSpeakerGain',
+    'dsPoliceRadio']
   const field = key => launchFields.find(f => f.key === key)
   assert.equal(field(input).control, 'select')
   assert.deepEqual(field(input).choices.map(([id]) => id), ['auto', 'native', 'sdl'])
   const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
     'handleLaunchInput', 'setLaunchOptionValue']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
-  const prefs = { dsTriggers: true, dsTriggerStrength: 'weak', dsLightbar: 'amber', dsHaptics: false }
+  const prefs = { dsTriggers: true, dsTriggerStrength: 'weak', dsLightbar: 'amber', dsHaptics: false, dsSpeaker: true }
   const config = { launch: { dsInput: 'auto', ...prefs } }
   const sdl = { id: 'sdl', missing: [], mismatched: [] }
   let notice
@@ -211,10 +219,14 @@ test('PlayStation input uses one localized select and preserves effects while SD
       const html = render(input)
       assert.match(html, /<select [^>]*data-option="dsInput">/)
       assert.ok(html.includes('<option value="' + value + '" selected>' + esc(label) + '</option>'), code)
-      for (const key of effects) {
-        const row = render(key)
-        assert.equal(/<(?:select|input)\b[^>]* disabled>/.test(row), value === 'sdl' && key !== 'dsHaptics', code + ' ' + key)
-        assert.equal(/<button\b[^>]* disabled>/.test(row), value === 'sdl' && key !== 'dsHaptics', code + ' ' + key)
+      for (const haptics of [true, false]) {
+        config.launch.dsHaptics = haptics
+        for (const key of effects) {
+          const row = render(key)
+          const disabled = (value === 'sdl' && readerOnly.includes(key)) || (!haptics && needHaptics.includes(key))
+          assert.equal(/<(?:select|input)\b[^>]* disabled>/.test(row), disabled, code + ' ' + key)
+          assert.equal(/<button\b[^>]* disabled>/.test(row), disabled, code + ' ' + key)
+        }
       }
       if (value !== 'sdl') continue
       assert.ok(html.includes('SDL3.dll') && html.includes('USB'), code)

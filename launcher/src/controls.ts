@@ -154,9 +154,69 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'dsFullPower',
+    label: 'Full Trigger & Rumble Power',
+    description: 'Full trigger and rumble strength, as on PS5. Off keeps the controller\'s softer PC setting.',
+    control: 'toggle',
+  },
+  {
     key: 'dsHaptics',
-    label: 'DualSense Haptics (USB)',
-    description: 'Connect by USB for detailed vibration effects.',
+    label: 'DualSense Haptics',
+    description: 'Detailed PS5 vibration effects. Off also turns off the controller speaker.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsHapticsGain',
+    label: 'Haptics Intensity',
+    description: 'From 0 to 24 dB. Leave blank for the default, 20 dB.',
+    control: 'integer',
+    min: 0,
+    max: 24,
+    placeholder: 'Default',
+    unit: 'dB',
+  },
+  {
+    key: 'dsRumbleMix',
+    label: 'Rumble in Haptics',
+    description: 'How much regular rumble to mix into the haptics over USB, from 0 to 150%. Leave blank for the default, 65%.',
+    control: 'integer',
+    min: 0,
+    max: 150,
+    placeholder: 'Default',
+    unit: '%',
+  },
+  {
+    key: 'dsBtHaptics',
+    label: 'Bluetooth HD Haptics (Experimental)',
+    description: 'Detailed vibration over Bluetooth. On a slow connection the controller keeps its standard rumble.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsPs5Layers',
+    label: 'PS5 Haptics Layers',
+    description: 'Adds PS5 effects for collisions, road surfaces and boats.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsSpeaker',
+    label: 'Controller Speaker',
+    description: 'Plays phone sounds and the police radio on the controller. USB only.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsSpeakerGain',
+    label: 'Speaker Volume',
+    description: 'From -24 to +6 dB. Leave blank for the default, 0 dB.',
+    control: 'integer',
+    min: -24,
+    max: 6,
+    placeholder: 'Default',
+    unit: 'dB',
+  },
+  {
+    key: 'dsPoliceRadio',
+    label: 'Police Radio on Controller Speaker',
+    description: 'Off plays the police radio on your main speakers.',
     control: 'toggle',
   },
   {
@@ -491,7 +551,21 @@ export const graphicsTabFields: string[] = [
 export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white']
 
 /** Controller settings. */
-export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+export const dualsenseFields: string[] = [
+  'dsInput',
+  'dsTriggers',
+  'dsTriggerStrength',
+  'dsLightbar',
+  'dsFullPower',
+  'dsHaptics',
+  'dsHapticsGain',
+  'dsRumbleMix',
+  'dsBtHaptics',
+  'dsPs5Layers',
+  'dsSpeaker',
+  'dsSpeakerGain',
+  'dsPoliceRadio',
+]
 
 /** Screen effects and camera settings. */
 export const postfxFields: string[] = [

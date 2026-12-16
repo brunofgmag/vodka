@@ -96,6 +96,14 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_HAPTICS_RUMBLE_MIX",
+    "LARP_DS_BT_HAPTICS",
+    "LARP_HAPTICS_PS5_LAYERS",
+    "LARP_DS_FULL_POWER",
+    "LARP_DS_SPEAKER",
+    "LARP_DS_SPEAKER_GAIN_DB",
+    "LARP_DS_POLICE_RADIO",
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
@@ -458,6 +466,41 @@ pub(super) fn build(
     }
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
+    }
+    // The haptics' own options: each is passed as it is set (the rows under
+    // DualSense Haptics are only dimmed while it is off; LARP_DS_HAPTICS=0
+    // already stops the USB and Bluetooth streams, the speaker and the PS5
+    // layers). A number left blank and a toggle left on pass nothing: the
+    // runtime's default.
+    if let Some(db) = launch.ds_haptics_gain {
+        child.env("LARP_HAPTICS_GAIN_DB", db.to_string());
+    }
+    if let Some(percent) = launch.ds_rumble_mix {
+        // 65 -> "0.65", exact (validate keeps it in 0..=150).
+        let percent = percent.max(0);
+        child.env(
+            "LARP_HAPTICS_RUMBLE_MIX",
+            format!("{}.{:02}", percent / 100, percent % 100),
+        );
+    }
+    if !launch.ds_bt_haptics {
+        child.env("LARP_DS_BT_HAPTICS", "0");
+    }
+    if !launch.ds_ps5_layers {
+        // (the runtime reads `0`/`off`/`false`/`no` as off; the launcher sends `0`)
+        child.env("LARP_HAPTICS_PS5_LAYERS", "0");
+    }
+    if !launch.ds_full_power {
+        child.env("LARP_DS_FULL_POWER", "0");
+    }
+    if !launch.ds_speaker {
+        child.env("LARP_DS_SPEAKER", "0");
+    }
+    if let Some(db) = launch.ds_speaker_gain {
+        child.env("LARP_DS_SPEAKER_GAIN_DB", db.to_string());
+    }
+    if !launch.ds_police_radio {
+        child.env("LARP_DS_POLICE_RADIO", "0");
     }
     if let Some(mb) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", mb.to_string());
