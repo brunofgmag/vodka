@@ -30,6 +30,7 @@ use larp_game::settings::{Lod, Target};
 mod hashes;
 
 
+const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const BATCH_INIT: usize = 0x529_0580;
 /// `push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 38h`:
 /// the four two-byte pushes are displaced.
@@ -203,11 +204,33 @@ fn has(base: usize, rva: usize, head: &[u8]) -> bool {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, head.len()) == head }
 }
 
+fn on_image(hash: &str, base: usize, rva: usize, head: &[u8]) -> bool {
+    BUILD.eq_ignore_ascii_case(hash) && base != 0 && has(base, rva, head)
+}
+
 /// Detours what this run's options ask for in the image at `base`. Call before the title runs.
-pub fn install(base: usize) {
-    if let Some(scale) = scale_of(Target::TreeFix) {
+pub fn install(hash: &str, base: usize) {
+    let tree_fix = scale_of(Target::TreeFix);
+    let tree_models = scale_of(Target::Lod(Lod::TreeModels));
+    let mut table = HashMap::new();
+    for which in SETTINGS_LODS {
+        if let Some(scale) = scale_of(Target::Lod(which)) {
+            for name in names(which) {
+                table.insert(joaat(name), (scale, *name));
+            }
+        }
+    }
+    if tree_fix.is_none() && tree_models.is_none() && table.is_empty() {
+        return;
+    }
+    if !BUILD.eq_ignore_ascii_case(hash) {
+        tracing::warn!("lod: tree_fix and the distance multipliers have offsets for build 1.0.2.1 only; left off for {hash}");
+        return;
+    }
+
+    if let Some(scale) = tree_fix {
         TREE_FIX_SCALE.store(scale.to_bits(), Ordering::Relaxed);
-        if !has(base, BATCH_INIT, &BATCH_HEAD) {
+        if !on_image(hash, base, BATCH_INIT, &BATCH_HEAD) {
             tracing::warn!("lod: the batch init is not at title+{BATCH_INIT:#x} in this build; tree_fix does nothing");
         } else {
             // SAFETY: the function's head (compared above; four whole push instructions, no
@@ -221,8 +244,8 @@ pub fn install(base: usize) {
         }
     }
 
-    if let Some(scale) = scale_of(Target::Lod(Lod::TreeModels)) {
-        if !has(base, ARCHETYPE_INIT, &ARCHETYPE_HEAD) {
+    if let Some(scale) = tree_models {
+        if !on_image(hash, base, ARCHETYPE_INIT, &ARCHETYPE_HEAD) {
             tracing::warn!("lod: the archetype init is not at title+{ARCHETYPE_INIT:#x} in this build; tree_model_distance does nothing");
         } else {
             TREE_MODEL_SCALE.store(scale.to_bits(), Ordering::Relaxed);
@@ -248,18 +271,10 @@ pub fn install(base: usize) {
         }
     }
 
-    let mut table = HashMap::new();
-    for which in SETTINGS_LODS {
-        if let Some(scale) = scale_of(Target::Lod(which)) {
-            for name in names(which) {
-                table.insert(joaat(name), (scale, *name));
-            }
-        }
-    }
     if table.is_empty() {
         return;
     }
-    if !has(base, GET, &GET_HEAD) {
+    if !on_image(hash, base, GET, &GET_HEAD) {
         tracing::warn!("lod: the visualsettings getter is not at title+{GET:#x} in this build; the distance multipliers do nothing");
         return;
     }
@@ -283,6 +298,23 @@ mod tests {
         assert!(hashes::BUSHES.windows(2).all(|w| w[0] < w[1]));
         // An oak found in memory with lodDist 600.
         assert!(is_vegetation(0x02CE_87AA));
+    }
+
+    #[test]
+    fn the_hooks_go_only_into_the_1_0_2_1_image() {
+        let sites: [(usize, &[u8]); 3] = [(BATCH_INIT, &BATCH_HEAD), (ARCHETYPE_INIT, &ARCHETYPE_HEAD), (GET, &GET_HEAD)];
+        for (rva, head) in sites {
+            let image = head.to_vec();
+            let base = image.as_ptr() as usize - rva;
+            assert!(on_image(BUILD, base, rva, head), "{rva:#x}");
+            assert!(on_image(&BUILD.to_ascii_uppercase(), base, rva, head), "{rva:#x}");
+            assert!(!on_image("another image", base, rva, head), "{rva:#x}");
+            assert!(!on_image(&BUILD[..16], base, rva, head), "{rva:#x}");
+            assert!(!on_image(BUILD, 0, rva, head), "{rva:#x}");
+            let mut changed = image.clone();
+            changed[head.len() - 1] ^= 1;
+            assert!(!on_image(BUILD, changed.as_ptr() as usize - rva, rva, head), "{rva:#x}");
+        }
     }
 
     #[test]
