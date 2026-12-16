@@ -752,13 +752,15 @@ impl Flights {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
-    for (a, n) in changed_runs(now, was) {
+    // Filter directly into the caller's runs. A fragmented 64 KiB piece
+    // could otherwise need 32,768 temporary (offset, length) pairs.
+    for_each_changed_run(now, was, |a, n| {
         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
         if title != card {
             title.copy_from_slice(card);
             runs.push((at + a, n));
         }
-    }
+    });
 }
 
 /// Stores the runs of a merge ([`merge_piece`]) into title memory: `runs`
@@ -1838,9 +1840,8 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn for_each_changed_run(now: &[u8], was: &[u8], mut visit: impl FnMut(usize, usize)) {
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Equal bytes, eight at a time while they last.
@@ -1857,9 +1858,54 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        runs.push((first, i - first));
+        visit(first, i - first);
     }
+}
+
+// merge_under_writes needs the complete list before it changes the
+// reference bytes or charges the page against the remaining run budget.
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    for_each_changed_run(now, was, |at, len| runs.push((at, len)));
     runs
+}
+
+#[cfg(test)]
+mod changed_run_tests {
+    use super::{changed_runs, merge_piece};
+
+    #[test]
+    fn merge_appends_only_runs_the_title_still_needs() {
+        let now = [1, 2, 0, 3, 4, 0, 5];
+        let was = [0; 7];
+        let mut title = [1, 2, 9, 3, 0, 8, 0];
+        let mut runs = vec![(0, 2)];
+
+        merge_piece(&now, &was, &mut title, 10, &mut runs);
+
+        // The first run already matches. Keep the whole second run,
+        // including its matching prefix, and leave title-only writes alone.
+        assert_eq!(title, [1, 2, 9, 3, 4, 8, 5]);
+        assert_eq!(runs, [(0, 2), (13, 2), (16, 1)]);
+        assert_eq!(changed_runs(&now, &was), [(0, 2), (3, 2), (6, 1)]);
+    }
+
+    #[test]
+    fn fragmented_piece_keeps_the_gaps_between_writes() {
+        let was = vec![0; super::PIECE];
+        let mut now = was.clone();
+        let mut title = vec![2; now.len()];
+        for byte in now.iter_mut().step_by(2) {
+            *byte = 1;
+        }
+        let mut runs = Vec::new();
+        merge_piece(&now, &was, &mut title, 0, &mut runs);
+        assert_eq!(runs.len(), now.len() / 2);
+        for (i, run) in runs.into_iter().enumerate() {
+            assert_eq!(run, (2 * i, 1));
+            assert_eq!(title[2 * i..2 * i + 2], [1, 2]);
+        }
+    }
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
