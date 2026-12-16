@@ -2206,7 +2206,7 @@ fn streamline_frame(
                 crate::barriers::record_textures(list, &read);
                 list.ResourceBarrier(&[transition(mask, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                 masked = crate::planes::record(
-                    host, list, mask, window, DXGI_FORMAT_R8_UNORM, &plane.texture, *viewed, false,
+                    host, list, mask, window, DXGI_FORMAT_R8_UNORM, &plane.texture, *viewed, crate::planes::Layer::Scene,
                 );
                 list.ResourceBarrier(&[transition(mask, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                 crate::barriers::record_textures(list, &unread);
