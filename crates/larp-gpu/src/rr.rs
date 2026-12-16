@@ -277,7 +277,7 @@ impl Map {
 
     fn plain_normals_refused(&self, format: u32) -> Option<String> {
         (self.normals_kind == Normals::Plain && !matches!(format, 2 | 6 | 10))
-            .then(|| format!("format {format} is not RGB16F, RGBA16F or RGBA32F"))
+            .then(|| format!("format {format} is not RGB32F, RGBA16F or RGBA32F"))
     }
 }
 
@@ -303,7 +303,9 @@ fn srgb(format: u32) -> bool {
 }
 
 pub(crate) fn typeless(format: u32) -> bool {
-    matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 83 | 90 | 92 | 94 | 97)
+    // 83 (BC5_UNORM) is typed; its typeless twin is 82. The depth/stencil
+    // typeless formats (21, 44, 46) never back a G-buffer colour slot.
+    matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -387,6 +389,10 @@ fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     }
     let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
     if !fresh.contains(&frame) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(frame, "Ray Reconstruction: camera view ignored as stale; not passed to this frame (said once)");
+        }
         return None;
     }
     if translation_off() {
@@ -550,6 +556,12 @@ pub(crate) fn gather(
         {
             hit_tex = Some(tex);
         }
+        if hit_tex.is_none() && noted.is_some() {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!("Ray Reconstruction: specular hit distance not taken (stale frame, unreadable, or not R32/R16 float); hit output absent (said once)");
+            }
+        }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
@@ -591,10 +603,20 @@ pub(crate) fn gather(
         if let Some(why) = map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32) {
             return fallback(&format!("normals: {why}"));
         }
+        // Known divergence: the converted path keeps specular motion vectors only in
+        // the RG-float formats (16 = R32G32_FLOAT, 34 = R16G16_FLOAT), while the
+        // non-converted path accepts a specular-motion slot in any format. The
+        // difference is intentional and left unchanged; recorded here for readers.
         let specular_mv = map
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
+        if map.specular_motion.is_some() && specular_mv.is_none() {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!("Ray Reconstruction: specular motion vectors not taken (slot unreadable, or format is not R32G32/R16G16 float); none passed to RR (said once)");
+            }
+        }
         let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
@@ -634,12 +656,20 @@ pub(crate) fn gather(
             Err(why) => return fallback(&why),
         },
     };
+    // Accepts any format here; the converted path above restricts to RG-float (16 | 34).
     let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
+    let had_hit = hit_tex.is_some();
     let hit = hit_tex.filter(|t| {
         // SAFETY: live texture.
         let desc = unsafe { t.GetDesc() };
         desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
+    if hit.is_none() && had_hit {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("Ray Reconstruction: specular hit distance dropped; smaller than the render size (said once)");
+        }
+    }
     Some(Guides {
         albedo,
         specular,
@@ -666,6 +696,24 @@ mod tests {
         }
         assert_eq!(guide_age_limit(" 2 "), 2);
         assert_eq!(guide_age_limit("0"), 1);
+    }
+
+    #[test]
+    fn typeless_separates_typeless_from_typed_formats() {
+        // BC5 family: 82 is the typeless head, 83 (BC5_UNORM) is typed.
+        assert!(typeless(82));
+        assert!(!typeless(83));
+        // Genuine typeless colour formats.
+        assert!(typeless(9)); // R16G16B16A16_TYPELESS
+        assert!(typeless(33)); // R16G16_TYPELESS
+        assert!(typeless(53)); // R16_TYPELESS
+        assert!(typeless(90)); // B8G8R8A8_TYPELESS
+        // Typed formats are not typeless.
+        assert!(!typeless(2)); // R32G32B32A32_FLOAT
+        assert!(!typeless(6)); // R32G32B32_FLOAT
+        assert!(!typeless(10)); // R16G16B16A16_FLOAT
+        assert!(!typeless(41)); // R32_FLOAT
+        assert!(!typeless(54)); // R16_FLOAT
     }
 
     #[test]
