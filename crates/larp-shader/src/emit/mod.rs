@@ -2415,16 +2415,27 @@ fn read_legacy_mul_plain(value: Option<&str>) -> LegacyMulPlain {
     LegacyMulPlain::Named(named)
 }
 
-/// Whether the program being emitted on this thread has its legacy products translated as
-/// plain ones ([`LegacyMulPlain`]). The shader cache keys on the switch's value
-/// ([`crate::SWITCHES`]).
-pub(crate) fn legacy_mul_plain() -> bool {
-    static ASKED: std::sync::OnceLock<LegacyMulPlain> = std::sync::OnceLock::new();
-    match ASKED.get_or_init(|| read_legacy_mul_plain(std::env::var("LARP_LEGACY_MUL_PLAIN").ok().as_deref())) {
-        LegacyMulPlain::None => false,
-        LegacyMulPlain::All => true,
-        LegacyMulPlain::Named(named) => named.binary_search(&by_hash::current_hash()).is_ok(),
+impl LegacyMulPlain {
+    fn takes(&self, hash: u64) -> bool {
+        match self {
+            LegacyMulPlain::None => false,
+            LegacyMulPlain::All => true,
+            LegacyMulPlain::Named(named) => named.binary_search(&hash).is_ok(),
+        }
     }
+}
+
+/// Whether the program being emitted on this thread has its legacy products translated as
+/// plain ones ([`LegacyMulPlain`]).
+pub(crate) fn legacy_mul_plain() -> bool {
+    legacy_mul_plain_for(by_hash::current_hash())
+}
+
+pub(crate) fn legacy_mul_plain_for(hash: u64) -> bool {
+    static ASKED: std::sync::OnceLock<LegacyMulPlain> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| read_legacy_mul_plain(std::env::var("LARP_LEGACY_MUL_PLAIN").ok().as_deref()))
+        .takes(hash)
 }
 
 #[cfg(test)]
@@ -2452,6 +2463,16 @@ mod legacy_mul_plain_tests {
     fn a_list_names_its_programs_in_order() {
         let asked = read_legacy_mul_plain(Some(" 8BBCBDA6008EAA37 , 0x776d835da5ffa646,8bbcbda6008eaa37,"));
         assert_eq!(asked, LegacyMulPlain::Named(vec![B, A]));
+    }
+
+    #[test]
+    fn a_list_takes_only_the_programs_it_names() {
+        let asked = read_legacy_mul_plain(Some("8bbcbda6008eaa37,776d835da5ffa646"));
+        assert!(asked.takes(A));
+        assert!(asked.takes(B));
+        assert!(!asked.takes(A ^ 1));
+        assert!(!LegacyMulPlain::None.takes(A));
+        assert!(LegacyMulPlain::All.takes(A ^ 1));
     }
 
     #[test]

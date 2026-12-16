@@ -982,7 +982,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(prof.tag());
         any = true;
     }
+    any |= feed_legacy_mul_plain(&mut f, super::legacy_mul_plain_for(h));
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+fn feed_legacy_mul_plain(f: &mut Feed, taken: bool) -> bool {
+    if taken {
+        f.u64(13);
+    }
+    taken
 }
 
 fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
@@ -1064,6 +1072,22 @@ mod reflection_tests;
 
 #[cfg(test)]
 mod sun_tile_tests;
+
+#[cfg(test)]
+mod legacy_mul_plain_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_program_left_plain_keeps_its_digest_and_a_taken_one_gets_its_own() {
+        let untouched = Feed(blake3::Hasher::new()).0.finalize();
+        let mut left = Feed(blake3::Hasher::new());
+        assert!(!feed_legacy_mul_plain(&mut left, false));
+        assert_eq!(left.0.finalize(), untouched);
+        let mut taken = Feed(blake3::Hasher::new());
+        assert!(feed_legacy_mul_plain(&mut taken, true));
+        assert_ne!(taken.0.finalize(), untouched);
+    }
+}
 
 #[cfg(test)]
 mod water_fallback_tests {
