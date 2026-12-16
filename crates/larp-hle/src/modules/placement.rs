@@ -885,7 +885,7 @@ pub extern "system" fn SetThreadGroupAffinity(
 pub fn effective_frame_threads() -> usize {
     bound_to()
         .map(|m| m.count_ones() as usize)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+        .unwrap_or_else(|| larp_gpu::process_processors(8))
 }
 
 /// Caps title thread priority requests on 6-core/12-thread and smaller CPUs

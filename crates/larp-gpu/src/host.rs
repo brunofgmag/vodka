@@ -1949,7 +1949,62 @@ pub(crate) fn effective_frame_threads() -> usize {
     if bound > 0 {
         bound
     } else {
-        std::thread::available_parallelism().map_or(8, |n| n.get())
+        process_processors(8)
+    }
+}
+
+pub fn process_processors(fallback: usize) -> usize {
+    let available = std::thread::available_parallelism().map_or(fallback, |n| n.get());
+    processors_in(process_affinity_mask(), available)
+}
+
+fn process_affinity_mask() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut process, mut system) = (0usize, 0usize);
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
+        return 0;
+    }
+    process
+}
+
+fn processors_in(mask: usize, available: usize) -> usize {
+    match mask.count_ones() as usize {
+        0 => available,
+        listed => listed.min(available),
+    }
+}
+
+#[cfg(test)]
+mod process_processor_tests {
+    use super::{effective_frame_threads, processors_in};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessAffinityMask};
+
+    #[test]
+    fn unbound_frame_threads_follow_the_process_mask() {
+        let (mut process, mut system) = (0usize, 0usize);
+        assert_ne!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) }, 0);
+        let lowest = process & process.wrapping_neg();
+        if lowest == process {
+            return;
+        }
+        let narrowed = process & !lowest;
+        assert_ne!(unsafe { SetProcessAffinityMask(GetCurrentProcess(), narrowed) }, 0);
+        let seen = effective_frame_threads();
+        assert_ne!(unsafe { SetProcessAffinityMask(GetCurrentProcess(), process) }, 0);
+        assert_eq!(seen, narrowed.count_ones() as usize);
+    }
+
+    #[test]
+    fn an_external_mask_limits_the_count_to_its_processors() {
+        assert_eq!(processors_in(0xFFFF, 32), 16);
+        assert_eq!(processors_in(0b1010, 32), 2);
+    }
+
+    #[test]
+    fn the_available_count_caps_the_mask_and_stands_in_for_an_unknown_one() {
+        assert_eq!(processors_in(usize::MAX, 32), 32);
+        assert_eq!(processors_in(0, 32), 32);
+        assert_eq!(processors_in(0, 8), 8);
     }
 }
 

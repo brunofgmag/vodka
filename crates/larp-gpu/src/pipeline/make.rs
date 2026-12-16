@@ -2859,7 +2859,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = crate::host::process_processors(4);
         let default = (logical / 6).clamp(1, 3);
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
@@ -2874,7 +2874,7 @@ fn in_world_worker_cap() -> usize {
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = crate::host::process_processors(4);
         (logical / 3).clamp(2, 3).max(in_world_worker_cap())
     })
 }
@@ -3209,7 +3209,7 @@ fn worker_plan(
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
 fn worker_count() -> WorkerPlan {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = crate::host::process_processors(4);
     let ram_gib = total_ram_gib();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
