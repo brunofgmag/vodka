@@ -1018,6 +1018,7 @@ mod tests {
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
             "LARP_LOCAL_SHADOW_ISOLATION",
+            "LARP_XMEM_SMALL_ARENA", "LARP_RESIDENCY_PRIORITY", "LARP_FRAME_GENERATION_UI", "LARP_P11_SCENE_UAV",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
