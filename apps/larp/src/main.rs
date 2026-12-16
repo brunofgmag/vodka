@@ -252,6 +252,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    larp_gpu::l3pin::pin_to_largest_l3();
     larp_gpu::pipeline::install_mirror_resolve(include_bytes!(concat!(env!("OUT_DIR"), "/mirror_current.dxil")));
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {

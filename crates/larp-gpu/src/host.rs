@@ -1958,7 +1958,7 @@ pub fn process_processors(fallback: usize) -> usize {
     processors_in(process_affinity_mask(), available)
 }
 
-fn process_affinity_mask() -> usize {
+pub(crate) fn process_affinity_mask() -> usize {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
     let (mut process, mut system) = (0usize, 0usize);
     if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
