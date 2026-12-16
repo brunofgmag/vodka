@@ -4892,7 +4892,7 @@ pub(crate) enum StepFrom {
     /// `root_view`).
     FillRoot,
     /// A block the list handed out to the title (`draw.rs`,
-    /// `upload_view`).
+    /// `UploadBlock::copied`).
     FillUpload,
     /// A texture copy's source footprint in a buffer (`list.rs`).
     FillFootprint,
