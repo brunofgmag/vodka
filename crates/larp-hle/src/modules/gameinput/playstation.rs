@@ -226,17 +226,17 @@ fn sync_active_hooks() {
     larp_loader::ps5_rumble::set_active(active);
 }
 
-pub(super) fn clear_triggers() {
-    *HOOKED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+pub(super) fn clear_levels() {
     *LEVELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
 }
 
 fn clear_effects() {
-    clear_triggers();
+    clear_levels();
+    *HOOKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
     *TITLE_LIGHTBAR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -397,12 +397,10 @@ pub(super) fn set_live_trigger_intensity(spec: &str) {
 
 /// The effects to send: the title's own effects (from the hook) when it
 /// built any this frame, otherwise the trigger levels GameInput's
-/// `SetRumble` carries, scaled by the active [`trigger_intensity`].
+/// `SetRumble` carries, scaled by the active [`trigger_intensity`]. With the
+/// title's Vibration & Haptics Strength at zero only resistance is left.
 pub(super) fn triggers() -> Triggers {
-    if RELEASING.load(std::sync::atomic::Ordering::Acquire)
-        || !super::Feedback::current().enabled()
-        || !enabled()
-    {
+    if RELEASING.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
         return Triggers::default();
     }
     // Debug sanity modes (`LARP_DS_TRIGGERS=2` test, `3` demo) bypass intensity
@@ -416,7 +414,15 @@ pub(super) fn triggers() -> Triggers {
     if intensity == super::ps5_trigger::Intensity::Off {
         return Triggers::default();
     }
-    let raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
+    let raw = if super::Feedback::current().enabled() {
+        per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
+    } else {
+        let built = lock_triggers(&HOOKED);
+        Triggers {
+            left: super::ps5_trigger::without_vibration(built.left),
+            right: super::ps5_trigger::without_vibration(built.right),
+        }
+    };
     Triggers {
         left: super::ps5_trigger::scale_encoded(raw.left, intensity),
         right: super::ps5_trigger::scale_encoded(raw.right, intensity),
@@ -716,7 +722,6 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
     let in_image = |address: usize, size: usize| {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
-    let feedback = super::Feedback::current();
     let mut found = lock_triggers(&HOOKED);
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
@@ -771,13 +776,11 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let bytes = super::ps5_trigger::encode(effect);
         *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
     }
-    // Always process lightbar events above, even with feedback muted.
-    let mut hooked = HOOKED
+    // Kept with vibration muted too: the title does not send a held effect
+    // again, so one dropped here would stay lost. `triggers` does the muting.
+    *HOOKED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if feedback.allows() {
-        *hooked = found;
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
 }
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
@@ -2806,6 +2809,111 @@ mod tests {
         // Switching back to strong restores the original full-strength effect immediately.
         set_live_trigger_intensity("strong");
         assert_eq!(triggers().right, weapon);
+    }
+
+    /// Effects as the title hands them to [`capture`], through the mute.
+    #[cfg(windows)]
+    #[test]
+    fn zero_strength_keeps_resistance_and_mutes_trigger_vibration() {
+        use super::super::{Feedback, set_feedback_strength};
+        use std::ffi::c_void;
+
+        // The strength is global: other tests must not see it at zero.
+        const CHILD: &str = "LARP_TEST_TRIGGERS_AT_ZERO_STRENGTH";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("LARP_DS_TRIGGERS", "1")
+                .env_remove("LARP_DS_TRIGGER_STRENGTH")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // The title's effect object. Its padding holds the kind for `kind`.
+        #[repr(C)]
+        struct Effect {
+            vtable: *const Getter,
+            target: u32,
+            kind: i32,
+            values: [u8; 16],
+        }
+        type Getter = unsafe extern "system" fn(*const c_void) -> i32;
+        unsafe extern "system" fn kind(object: *const c_void) -> i32 {
+            // SAFETY: only called on an `Effect` below.
+            unsafe { (*object.cast::<Effect>()).kind }
+        }
+        static VTABLE: [Getter; 2] = [kind, kind];
+        const L2: u32 = 2;
+        const R2: u32 = 3;
+        const RELEASE: i32 = 2;
+        const RESISTANCE: i32 = 3;
+        const WEAPON: i32 = 4;
+        const VIBRATION: i32 = 5;
+        let send = |target, kind_of: i32, v: [u8; 3]| {
+            let mut values = [0; 16];
+            values[..3].copy_from_slice(&v);
+            let effect = Effect {
+                vtable: VTABLE.as_ptr(),
+                target,
+                kind: kind_of,
+                values,
+            };
+            let objects = [(&raw const effect).cast::<c_void>()];
+            // A pointer to the objects, then how many.
+            let list = [objects.as_ptr() as usize, 1];
+            // `capture` wants the vtable and the getter inside the image.
+            let base = (VTABLE.as_ptr() as usize).min(kind as *const () as usize);
+            // SAFETY: the layout `capture` reads, alive for the call.
+            unsafe { capture(base, list.as_ptr().cast()) };
+        };
+        let modes = || (triggers().left[0], triggers().right[0]);
+
+        set_feedback_strength(10);
+        send(L2, RESISTANCE, [0, 4, 0]);
+        send(R2, VIBRATION, [0, 8, 30]);
+        assert_eq!(modes(), (0x21, 0x26));
+        let held = triggers().left;
+
+        // A held resistance stays, a held vibration stops.
+        set_feedback_strength(0);
+        assert_eq!(triggers().left, held);
+        assert_eq!(modes(), (0x21, 0));
+        // Still held when turned up: it goes on, as the title does not send
+        // it again.
+        set_feedback_strength(10);
+        assert_eq!(modes(), (0x21, 0x26));
+        set_feedback_strength(0);
+        assert_eq!(modes(), (0x21, 0));
+        // Nor does the vibration `SetRumble` asks for start.
+        set_levels(Feedback::current(), 1.0, 1.0);
+        assert_eq!(modes(), (0x21, 0));
+
+        // New effects at zero: the title sends each only once.
+        send(L2, RESISTANCE, [0, 8, 0]);
+        assert_ne!(triggers().left, held);
+        let changed = triggers().left;
+        send(R2, WEAPON, [2, 6, 8]);
+        assert_eq!(modes(), (0x21, 0x25));
+        // A release at zero is a release.
+        send(R2, RELEASE, [0; 3]);
+        assert_eq!(modes(), (0x21, 0));
+
+        // Turned up again: nothing sent meanwhile was lost.
+        set_feedback_strength(5);
+        assert_eq!(triggers().left, changed);
+        assert_eq!(modes(), (0x21, 0));
     }
 
     #[cfg(windows)]
