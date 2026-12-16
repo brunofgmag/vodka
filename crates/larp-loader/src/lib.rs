@@ -26,6 +26,7 @@ mod console_insn;
 mod crash;
 mod parachute_guard;
 mod kind_lookup_guard;
+mod frame_batch_take;
 mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
@@ -49,6 +50,7 @@ pub use crash::{
 };
 pub use parachute_guard::enable_parachute_guard;
 pub use kind_lookup_guard::enable_kind_lookup_guard;
+pub use frame_batch_take::enable_frame_batch_take;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};

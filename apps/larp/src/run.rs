@@ -276,6 +276,13 @@ pub fn run(
     {
         tracing::info!("kind lookup guard enabled (LARP_KIND_LOOKUP_GUARD=0 turns it off)");
     }
+    // A take that finds the frame batch pool empty waits for a context
+    // instead of stopping at the take's own int3.
+    if larp_loader::enable_frame_batch_take(&hash, image.base()) {
+        tracing::info!("frame batch take recovery enabled");
+    } else {
+        tracing::warn!("frame batch take recovery unavailable for this title image");
+    }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
