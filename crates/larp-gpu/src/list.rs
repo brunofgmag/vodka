@@ -340,6 +340,10 @@ static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> =
 // Insertion still checks both limits with IDLE locked.
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Spare host lists that never ran and went back to [`IDLE`] instead of
+/// being freed ([`HostLease`]'s drop), for the line in the log.
+static SPARES_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
 /// above what a frame's flights hold at once, not a budget: a list dropped
@@ -457,7 +461,18 @@ impl std::ops::Deref for HostLease {
 
 impl Drop for HostLease {
     fn drop(&mut self) {
-        if !*self.ran.get_mut() {
+        // One as the pool gives it out, closed and given back and not
+        // opened since, holds nothing and was not run either: the spare a
+        // back list over `BACKS_MOST` carries ([`spare_list`]). It is kept
+        // like one that ran: freeing it and making the next spare, dozens a
+        // frame, took the driver's lock both times.
+        let spare = !*self.ran.get_mut();
+        if spare
+            && !self
+                .host
+                .as_ref()
+                .is_some_and(crate::host::HostList::released)
+        {
             return;
         }
         let Some(host) = self.host.take() else { return };
@@ -482,6 +497,17 @@ impl Drop for HostLease {
         } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            return;
+        }
+        drop(idle);
+        if spare {
+            let kept = SPARES_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if kept.is_power_of_two() && kept >= 1024 {
+                tracing::info!(
+                    kept,
+                    "command lists: unused spare host lists kept for reuse"
+                );
+            }
         }
     }
 }
@@ -3225,3 +3251,70 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod lease_tests {
+    use windows::core::Interface;
+
+    use std::sync::atomic::Ordering;
+
+    use super::{HostLease, IDLE, IDLE_FULL, SPARES_KEPT};
+    use crate::host::host;
+    use crate::queue::QUEUE_TEST;
+
+    fn idle_direct() -> usize {
+        IDLE.lock().unwrap_or_else(|e| e.into_inner()).0[0].len()
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device with enhanced barriers"]
+    fn a_spare_that_never_ran_goes_back_to_the_pool_and_an_open_one_does_not() {
+        let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let host = host().expect("a D3D12 device with enhanced barriers");
+
+        // A spare as `spare_list` makes one: closed, on no allocator.
+        let spare = host.new_closed_list_for(false).expect("a closed host list");
+        assert!(spare.released());
+        let raw = spare.list.as_raw();
+        let before = idle_direct();
+        let counted = SPARES_KEPT.load(Ordering::Relaxed);
+        drop(HostLease::new(spare));
+        assert_eq!(idle_direct(), before + 1, "the spare is kept");
+        assert_eq!(
+            SPARES_KEPT.load(Ordering::Relaxed),
+            counted + 1,
+            "a kept spare is counted"
+        );
+        let again = super::idle_list(false).expect("the kept spare");
+        assert_eq!(
+            again.list.as_raw(),
+            raw,
+            "the pool gives the same list out again"
+        );
+        assert!(again.released());
+
+        // One opened for recording that never ran is freed, as before.
+        let open = host.new_list_for(false).expect("an open host list");
+        assert!(!open.released());
+        let before = idle_direct();
+        drop(HostLease::new(open));
+        assert_eq!(
+            idle_direct(),
+            before,
+            "an opened list that never ran is not kept"
+        );
+
+        // With the pool full a spare is freed, and not counted as kept.
+        let spare = host.new_closed_list_for(false).expect("a closed host list");
+        let counted = SPARES_KEPT.load(Ordering::Relaxed);
+        let full = IDLE_FULL.swap(true, Ordering::AcqRel);
+        drop(HostLease::new(spare));
+        IDLE_FULL.store(full, Ordering::Release);
+        assert_eq!(idle_direct(), before, "a full pool keeps nothing");
+        assert_eq!(
+            SPARES_KEPT.load(Ordering::Relaxed),
+            counted,
+            "a spare that was freed is not counted"
+        );
+    }
+}
