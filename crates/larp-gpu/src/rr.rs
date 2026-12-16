@@ -269,6 +269,12 @@ impl Map {
             || self.pass.get(self.albedo).is_some_and(|&f| srgb(f))
     }
 
+    // Conversion always packs roughness into the normals texture.
+    fn guide_layout(&self) -> (bool, bool) {
+        let converted = self.converts();
+        (converted, converted || self.roughness == Roughness::Packed)
+    }
+
     fn plain_normals_refused(&self, format: u32) -> Option<String> {
         (self.normals_kind == Normals::Plain && !matches!(format, 2 | 6 | 10))
             .then(|| format!("format {format} is not RGB16F, RGBA16F or RGBA32F"))
@@ -499,6 +505,7 @@ pub(crate) fn gather(
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    refused: impl FnOnce(bool) -> bool,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -527,6 +534,11 @@ pub(crate) fn gather(
     if !fresh.contains(&bound.frame) {
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
+    let (converted, packed) = map.guide_layout();
+    if refused(packed) {
+        creation_failed();
+        return None;
+    }
     let mut held = Vec::new();
     let mut hit_tex = None;
     if !hit_off() {
@@ -544,7 +556,7 @@ pub(crate) fn gather(
         prepared_texture(list, addr, name, &mut held, render)
     };
     let view = view(&fresh);
-    if map.converts() {
+    if converted {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
             if let Some((_, t)) = cache.iter().find(|(s, _)| *s == slot) {
@@ -597,8 +609,8 @@ pub(crate) fn gather(
             hit,
             reactive,
             specular_mv,
-            packed: true,
-            converted: true,
+            packed,
+            converted,
             view,
             _held: held,
         });
@@ -636,8 +648,8 @@ pub(crate) fn gather(
         hit,
         reactive: None,
         specular_mv,
-        packed: map.roughness == Roughness::Packed,
-        converted: false,
+        packed,
+        converted,
         view,
         _held: held,
     })
@@ -664,6 +676,16 @@ mod tests {
         assert_eq!((map.normals_kind, map.specular_kind, map.roughness), (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1)));
         assert!(map.converts());
         assert_eq!(map.roughness_slot(), 1);
+    }
+
+    #[test]
+    fn guide_layout_matches_the_textures_submitted_to_ngx() {
+        assert_eq!(Map::parse(BUILT_IN).unwrap().guide_layout(), (true, true));
+        for (roughness, packed) in [("2a", true), ("3", false)] {
+            let spec =
+                format!("pass:10/10/10/41,albedo:0,specular:1,normals:2,roughness:{roughness}");
+            assert_eq!(Map::parse(&spec).unwrap().guide_layout(), (false, packed));
+        }
     }
 
     #[test]
