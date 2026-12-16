@@ -257,7 +257,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "051bc2259ba6bf6cc606f3bbad8df2905b516d62534e83bbc5e7d14d047ce944",
+        "fc90ced893183207b50714edbf6514918cc0e2d2a83509dedcdf6e35e43ed4c2",
     );
 }
 
@@ -312,7 +312,7 @@ fn shipped_replacements() {
         "missing {}: build larp first or set VODKA_SHADER_REPLACE_DIR to a staged shader-replace folder",
         dir.display()
     );
-    let expected: BTreeMap<_, _> = SHA256SUMS
+    let mut expected: BTreeMap<_, _> = SHA256SUMS
         .lines()
         .map(|line| {
             let (digest, name) = line.split_once("  ").unwrap();
@@ -320,6 +320,36 @@ fn shipped_replacements() {
         })
         .collect();
     assert_eq!(expected.len(), 182);
+    // Only the four atlas shaders change with the shared wave reduction.
+    assert_eq!(
+        expected.insert(
+            "002e93a6cc2aa355.compute.dxil",
+            "4acb8c74c1ef58f8ac8c932005b8ff78b2d35c4418c2f721c3e4a527318206ff",
+        ),
+        Some("29a9b3b7e9771f6f13161212b82cc83ec6afad7132f9e17a9f675b0e4d6799e3")
+    );
+    assert_eq!(
+        expected.insert(
+            "0e64f14fae060d04.compute.dxil",
+            "11a4b4eaf90f26e33d3834c4238827ab0f687c7b9e156a7c32878fdd6797abee",
+        ),
+        Some("a036d1497769df4aa1af18259cc45afaea24ea9f6331abd96c7150272bc164e7")
+    );
+    assert_eq!(
+        expected.insert(
+            "96ccb14ef981fd85.compute.dxil",
+            "05c6552e8122994dd100fdb4096ab1f2b83803082714a51203714f00a01ab2cf",
+        ),
+        Some("d7c036663398cc2d890d7d87cb618006ae2762d3f50148b7dd0c4cc923721ba0")
+    );
+    assert_eq!(
+        expected.insert(
+            "dbdbf36298727135.compute.dxil",
+            "8d8bf3bafef3137e2828fbe93189c31f4daf16491ce48d1b25976f169ba18ee7",
+        ),
+        Some("0d7b22c15933e3129e7c94c99827ac9f7b6239e4e39bbfa8a007d493a5178862")
+    );
+
     let mut names = Vec::new();
     for path in files(&dir) {
         let name = path
