@@ -68,6 +68,8 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
+    /// Draws the lens flare's stars or ghosts ([`is_lens_flare`]).
+    lens_flare: bool,
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
@@ -181,6 +183,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+                lens_flare: is_lens_flare(&bytes),
                 container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
@@ -682,6 +685,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
+        lens_flare: false,
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
         translated,
@@ -1023,7 +1027,48 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// The lens flare is drawn (the `F10` `lens_flare` row, `LARP_LENS_FLARE`);
+/// off, the draws of its stars and ghosts are skipped. Live.
+static KEEP_LENS_FLARE: AtomicBool = AtomicBool::new(true);
+
+/// Keeps the title's lens flare (`kept`) or skips the draws that make it: the
+/// stars round bright lights (`VS_FlareMask*` / `PS_FlareMask` of the title's
+/// `lens_flares` shaders) and the ghosts across the screen
+/// (`PS_CalculateGhosts`). The glare blur and the coronas stay.
+pub fn ask_lens_flare(kept: bool) {
+    if KEEP_LENS_FLARE.swap(kept, std::sync::atomic::Ordering::Relaxed) != kept {
+        tracing::info!(kept, "lens flare: its draws are {}", if kept { "kept" } else { "skipped" });
+    }
+}
+
+/// A program of the lens flare's, by the program name its container carries.
+/// The title's `shaders.rpf` names these four programs and no other with
+/// `FlareMask` or `CalculateGhosts` in it.
+fn is_lens_flare(container: &[u8]) -> bool {
+    const NAMES: [&[u8]; 4] = [
+        b"PS_FlareMask_",
+        b"VS_FlareMaskSingleStar_",
+        b"VS_FlareMaskMultiStar_",
+        b"PS_CalculateGhosts_",
+    ];
+    container.len() <= 65_536 && NAMES.iter().any(|n| container.windows(n.len()).any(|w| w == *n))
+}
+
+/// The shader of `shaders` whose draws are skipped now: the lens flare's
+/// while the switch is off, or one skipped for the whole run.
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    if !KEEP_LENS_FLARE.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(shader) = shaders.iter().find(|shader| shader.lens_flare)
+    {
+        return Some(shader.hash.as_str());
+    }
+    skipped_for_run(shaders)
+}
+
+/// The shader of `shaders` skipped for the whole run (`LARP_SKIP_PIPELINES`).
+/// The workers make no pipeline with one. The lens flare's switch is not
+/// one of these: it can be turned back on at any time.
+fn skipped_for_run(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
@@ -1578,6 +1623,56 @@ pub(crate) fn live_quads_report() {
     );
 }
 #[cfg(test)]
+mod lens_flare_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_lens_flare_programs_are_found_by_name() {
+        // The four programs of shaders.rpf with FlareMask or CalculateGhosts in their names.
+        for name in [
+            &b"PS_FlareMask_f6657ec3_Wrapped"[..],
+            b"VS_FlareMaskSingleStar_f6657ec3_Wrapped",
+            b"VS_FlareMaskMultiStar_f6657ec3_Wrapped",
+            b"PS_CalculateGhosts_83c1062a_Wrapped",
+        ] {
+            let container = [&b"DXBC...."[..], name, b"...."].concat();
+            assert!(is_lens_flare(&container), "{}", String::from_utf8_lossy(name));
+        }
+        // Other programs, and the words alone (a resource or field name).
+        for name in [
+            &b"PS_GlareBlurPass_0_784d6491"[..],
+            b"Coronas",
+            b"FlareBitMaskSingleStar",
+            b"PS_EarlyComposite_HeatHaze",
+            b"FlareMask",
+            b"FlareMaskTexture",
+            b"PS_FlareMaskBlur_0",
+            b"CalculateGhostsCount",
+        ] {
+            assert!(!is_lens_flare(name), "{}", String::from_utf8_lossy(name));
+        }
+        assert!(!is_lens_flare(&[b"PS_FlareMask_f6657ec3".as_slice(), &[0; 65_536]].concat()));
+    }
+
+    #[test]
+    fn the_switch_skips_the_flare_draws_but_its_pipelines_are_still_made() {
+        let flare = shader("pixel", b"DXBC....PS_FlareMask_f6657ec3_Wrapped....switch test");
+        let other = shader("pixel", b"DXBC....PS_GlareBlurPass_0_784d6491....switch test");
+        assert!(flare.lens_flare && !other.lens_flare);
+        let both = [Arc::clone(&flare), Arc::clone(&other)];
+
+        ask_lens_flare(false);
+        assert_eq!(skipped_shader(&both), Some(flare.hash.as_str()));
+        assert_eq!(skipped_shader(std::slice::from_ref(&other)), None);
+        // The workers still make it, so turning the flare back on draws at once.
+        assert_eq!(skipped_for_run(&both), None);
+
+        ask_lens_flare(true);
+        assert_eq!(skipped_shader(&both), None);
+    }
+}
+
+#[cfg(test)]
 mod shed_tests {
     use super::*;
     // Each fixture changes the same process-wide retained blob and byte counts.
@@ -1621,7 +1716,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, lens_flare: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

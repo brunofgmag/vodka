@@ -575,6 +575,7 @@ export const postfxFields: string[] = [
   'aim_vignette',
   'dark_edges',
   'heat_haze',
+  'lens_flare',
   'first_person',
   'first_person_fov',
 ]
@@ -656,6 +657,7 @@ export const friendlyDescriptions: Record<string, string> = {
   aim_vignette: 'Darkens corners when aiming or driving fast.',
   dark_edges: 'Turn back on if you see blocky edges.',
   heat_haze: 'Adds a shimmer above hot surfaces.',
+  lens_flare: 'Stars and ghosts from bright lights. Coronas stay.',
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',

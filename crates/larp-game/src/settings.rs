@@ -179,6 +179,8 @@ pub enum ScreenEffect {
     /// Heat-haze shimmer distortion in `PS_EarlyComposite_HeatHaze_*` and
     /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::shader_cache`).
     HeatHaze,
+    /// The lens flare's stars and ghosts: their draws skipped (`larp_gpu::pipeline`).
+    LensFlare,
 }
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
@@ -782,6 +784,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "lens_flare",
+        page: Page::Picture,
+        label: "Lens flare",
+        about: "Experimental. Off: no stars round bright lights and no ghosts across the screen; coronas and glare stay.",
+        target: Target::ScreenEffect(ScreenEffect::LensFlare),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_LENS_FLARE"),
     },
     Setting {
         key: "draw_scale",
