@@ -248,6 +248,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LIGHTING_BOOST",
     "LARP_LIGHTING_PROF",
     "LARP_P11_SPLIT",
+    "LARP_P11_SCENE_UAV",
     "LARP_RT_PHASE_BOOST",
 ];
 /// Nor do those with these prefixes.

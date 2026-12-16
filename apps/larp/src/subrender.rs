@@ -1722,7 +1722,22 @@ const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 5] = [
 
 const SITE_P11_58: CallSitePatch = CallSitePatch { name: "p11_at_58", rva: 0x0125_8B62, expected: [0xE8, 0xE9, 0x0E, 0x11, 0xFF] };
 const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x0125_90BA, expected: [0xE8, 0x91, 0x09, 0x11, 0xFF] };
-const P11_TARGET_CHECKS: [ByteCheck; 4] = [
+const P11_TARGET_CHECKS: [ByteCheck; 7] = [
+    // Part B's scene colour UAV request (`p11_track_scene_uav`): the UAV
+    // getter, the tracker, and the title's own request in B
+    // (0x1259248..0x1259295) whose arguments it copies.
+    ByteCheck { name: "p11 scene UAV getter", rva: 0x0542_5710, expected: &[0x48, 0x8B, 0x05, 0x41, 0x04, 0x24, 0x02, 0xC3] },
+    ByteCheck { name: "p11 track request", rva: 0x04DB_CE00, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53] },
+    ByteCheck {
+        name: "p11 scene UAV request",
+        rva: 0x0125_9248,
+        expected: &[
+            0x49, 0x8B, 0x3F, 0xE8, 0xC0, 0xC4, 0x1C, 0x04, 0x48, 0x85, 0xC0, 0x74, 0x40, 0x4C, 0x8B, 0x40, 0x08, 0x41, 0x0F, 0xB7, 0x48, 0x12, 0xFF,
+            0xC9, 0x66, 0x3B, 0x0D, 0x51, 0xA8, 0x6E, 0x09, 0x73, 0x2C, 0x0F, 0xB7, 0x48, 0x16, 0x4C, 0x8D, 0x4C, 0x24, 0x48, 0xB2, 0x01, 0x66, 0x41,
+            0x89, 0x49, 0x04, 0x48, 0x89, 0xF9, 0x8B, 0x40, 0x12, 0x41, 0x89, 0x01, 0xC6, 0x87, 0xA4, 0x21, 0x01, 0x00, 0x01, 0x66, 0xC7, 0x44, 0x24,
+            0x20, 0x05, 0x01, 0xE8, 0x6B, 0x3B, 0xB6, 0x03,
+        ],
+    },
     ByteCheck { name: "p11 body", rva: 0x0125_8AE0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57] },
     ByteCheck { name: "p11 0x6d target", rva: 0x0125_90B2, expected: &[0x49, 0x8B, 0x0F, 0xBA, 0x6D, 0x00, 0x00, 0x00] },
     ByteCheck { name: "p11 epilog", rva: 0x0125_9375, expected: &[0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F] },
@@ -3539,8 +3554,65 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
         bind_cbv_1();
         bind_cbv_2();
         bind_gi_cbv();
+        if gctx != 0 && p11_scene_uav_enabled() {
+            p11_track_scene_uav(base, gctx);
+        }
     }
     base + 0x0125_90B2
+}
+
+/// Whether Part B repeats the scene colour UAV request (default on;
+/// `LARP_P11_SCENE_UAV=0` turns it off for A/B runs).
+fn p11_scene_uav_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_P11_SCENE_UAV").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        );
+        tracing::info!("phase=11 split: Part B requests the scene colour UAV (LARP_P11_SCENE_UAV) on={on}");
+        on
+    })
+}
+
+/// The sky (`0x1185f13`, inside B's `0x3278690`) binds the scene colour UAV
+/// from `0x5425710` straight into `gctx + 0x39c0` and dispatches without a
+/// tracking request. Unsplit, the request that put scene colour in UAV state
+/// was the last thing before 0x6d (`0x93d998`, end of `0x3276190`), on the
+/// same list. Split, that request ends A's list, B's first tracked use is the
+/// celestial draws' lazy RT bind, and the list-boundary fixup moves scene
+/// colour UAV->RT before the sky runs: 8x8 tiles of the sky read back as zero
+/// on some frames. Make the same request at the start of B, as the title
+/// itself does at `0x1259255..0x1259290` (dl=1, code 0x105, the view's own
+/// subresource range), so B starts in UAV state and the tracker emits UAV->RT
+/// inside B after the sky, as in the unsplit list.
+unsafe fn p11_track_scene_uav(base: usize, gctx: usize) {
+    // SAFETY: B's worker, list open (the depth SRV replay just made a 0x103
+    // request through the same 0x4dbce00). Byte-checked in P11_TARGET_CHECKS.
+    unsafe {
+        let scene_uav: extern "system" fn() -> usize = std::mem::transmute(base + 0x0542_5710);
+        let track: extern "system" fn(usize, u8, usize, *const u8, u16) = std::mem::transmute(base + 0x04DB_CE00);
+        let view = scene_uav();
+        if view == 0 {
+            return;
+        }
+        let tex = *((view + 8) as *const usize);
+        if tex == 0 {
+            return;
+        }
+        let id = *((tex + 0x12) as *const u16);
+        let limit = *((base + 0x0A94_3AB8) as *const u16);
+        if id.wrapping_sub(1) >= limit {
+            return;
+        }
+        let mut range = [0u8; 8];
+        range[..4].copy_from_slice(&*((view + 0x12) as *const [u8; 4]));
+        range[4..6].copy_from_slice(&*((view + 0x16) as *const [u8; 2]));
+        *((gctx + 0x121A4) as *mut u8) = 1;
+        track(gctx, 1, tex, range.as_ptr(), 0x105);
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::info!("phase=11 split: B requested scene colour UAV (code 0x105) before 0x6d"));
 }
 
 /// Called by `larp_p11_at_6d` (`0x12590ba: call 0x369a50`, Marker `0x6d`).
