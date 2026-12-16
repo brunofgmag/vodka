@@ -5699,18 +5699,9 @@ impl State {
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
-            (false, false, false, false);
-        for s in &p.stages {
-            any_lists |= s.plan.lists;
-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some();
-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
-        }
-        let list_ctx = if any_lists || any_promoted_views {
+        let any_promoted_srvs = p.has_promoted_srvs;
+        let any_promoted_cbvs = p.has_promoted_cbvs;
+        let list_ctx = if p.uses_lists {
             match self.heaps[0] {
                 0 => None,
                 h => {
@@ -5733,7 +5724,7 @@ impl State {
         } else {
             None
         };
-        let hoisted_epochs = if any_lists || any_promoted_srvs || any_promoted_views || any_promoted_cbvs {
+        let hoisted_epochs = if p.uses_lists || any_promoted_srvs || any_promoted_cbvs {
             let refresh_key = list.refresh_key();
             let indirect_epoch = list.indirect_epoch();
             let stage_seq = crate::descriptor::stage::seq();
