@@ -11,6 +11,8 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+// Ported from ReVIctory (and gamingwithhomie/larp #613): the pause menu's Exit Game quits to the desktop.
+pub mod exit_game;
 pub mod firstperson;
 mod host;
 pub mod modules;
