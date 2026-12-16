@@ -12,10 +12,9 @@
 //! So the title's 27 static samplers ([`TITLE`]) are made right after the
 //! device, in the table's order, and kept ([`prime`]). The places are part of
 //! a blob's name ([`places`]): blobs written before this are not read.
-//! Only VODKA's own blob names change: the serialized root signatures stay
-//! byte for byte the same, so the driver's own shader cache still serves
-//! what it holds, and pipelines without static samplers, AMD, Intel and Wine
-//! are as before.
+//! Opt-in anisotropy appends its variants after all original entries.
+//! This preserves every original place and only changes root signatures
+//! which actually use a stronger sampler.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -62,6 +61,44 @@ const TITLE: [Words; 27] = [
     [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
+fn upgrade(w: &Words, level: u32) -> bool {
+    crate::sampler::raise_filter(
+        level, w[0], [w[1], w[2]], w[5], w[6], [f32::from_bits(w[8]), f32::from_bits(w[9])],
+    )
+}
+
+fn ordered(level: u32) -> Vec<Words> {
+    let mut list = TITLE.to_vec();
+    if level != 0 {
+        for mut w in TITLE {
+            if upgrade(&w, level) {
+                w[0] = 0x55;
+                w[5] = level;
+                if !list.contains(&w) {
+                    list.push(w);
+                }
+            }
+        }
+    }
+    list
+}
+
+/// Keep the translation and its on-disk cache independent of the setting.
+/// Only copy a stage's samplers if at least one entry actually changes.
+pub(super) fn filtered(samplers: &[StaticSampler], level: u32) -> std::borrow::Cow<'_, [StaticSampler]> {
+    let mut result = std::borrow::Cow::Borrowed(samplers);
+    if level != 0 {
+        for (i, s) in samplers.iter().enumerate() {
+            if upgrade(&words(s), level) {
+                let changed = &mut result.to_mut()[i];
+                changed.filter = 0x55;
+                changed.max_anisotropy = level;
+            }
+        }
+    }
+    result
+}
+
 /// Part of the name of every blob with static samplers ([`places`]). Bumped
 /// when a release must pass over earlier blobs with static samplers on native
 /// Windows NVIDIA without touching serialized root signatures or the driver's
@@ -72,6 +109,8 @@ const GENERATION: u32 = 1;
 /// driver keeps the places.
 struct Made {
     samplers: Vec<Words>,
+    /// Only entries successfully primed in deterministic order are reusable.
+    stable: usize,
     _roots: Vec<ID3D12RootSignature>,
 }
 
@@ -87,24 +126,25 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let samplers = ordered(crate::sampler::anisotropy());
+    let mut roots = Vec::with_capacity(samplers.len());
+    for w in &samplers {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), stable: 0, _roots: roots }));
                 return;
             }
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    let _ = MADE.set(Mutex::new(Made { stable: samplers.len(), samplers, _roots: roots }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
 /// its samplers. Empty without samplers and where the order does not matter.
-/// For a sampler not in [`TITLE`] the place is this run's own, and so is the
+/// For an unprimed sampler the place is this run's own, and so is the
 /// name: a later run never reads the blob. Call before the root signature is
 /// made.
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
@@ -112,9 +152,10 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         return Vec::new();
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let Made { samplers: list, _roots: roots } = &mut *made;
+    let Made { samplers: list, stable, _roots: roots } = &mut *made;
     places_in(
         list,
+        *stable,
         samplers,
         || {
             RUN_OWN.set(true);
@@ -149,7 +190,7 @@ pub(crate) fn identity() -> &'static [u8] {
         return b"unordered";
     };
     let made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.samplers.starts_with(&TITLE) {
+    if made.stable >= TITLE.len() {
         b"title places"
     } else {
         b"this run's places"
@@ -158,6 +199,7 @@ pub(crate) fn identity() -> &'static [u8] {
 
 fn places_in(
     made: &mut Vec<Words>,
+    stable: usize,
     samplers: &[StaticSampler],
     run: impl Fn() -> u128,
     mut unlisted: impl FnMut(&Words),
@@ -171,7 +213,7 @@ fn places_in(
             made.push(w);
             made.len() - 1
         });
-        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
+        places.push((place as u32, (place >= stable).then(&run)));
     }
     encode(&places)
 }
@@ -274,6 +316,24 @@ mod tests {
     }
 
     #[test]
+    fn filtering_preserves_original_places_and_only_appends_known_variants() {
+        let originals = TITLE.map(|w| sampler(&w));
+        assert_eq!(ordered(0), TITLE);
+        for level in [0, 2, 4, 8, 16] {
+            let mut list = ordered(level);
+            assert!(list.starts_with(&TITLE));
+            let stable = list.len();
+            let adjusted = filtered(&originals, level);
+            assert_eq!(adjusted[0], originals[0]);
+            assert_eq!(adjusted[1].filter, if level == 0 { 0x15 } else { 0x55 });
+            assert_eq!(adjusted[10].max_anisotropy, level.max(4));
+            assert_eq!(adjusted[18].mip_lod_bias, -1.5);
+            places_in(&mut list, stable, &adjusted, || unreachable!(), |_| unreachable!());
+            assert_eq!(list.len(), stable);
+        }
+    }
+
+    #[test]
     fn places_lookup_encodes_title_and_unlisted_with_generation() {
         use std::cell::Cell;
         let root = b"a serialized root signature".as_slice();
@@ -294,16 +354,16 @@ mod tests {
         let mut made = TITLE.to_vec();
 
         for (i, w) in TITLE.iter().enumerate() {
-            let now = places_in(&mut made, &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
+            let now = places_in(&mut made, TITLE.len(), &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
             assert_eq!(now, tag(&[i as u32]));
         }
-        let two = places_in(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
+        let two = places_in(&mut made, TITLE.len(), &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
         assert_eq!(two, tag(&[3, 5]));
         assert_eq!((runs.get(), made_now.get(), made.len()), (0, 0, TITLE.len()));
 
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
-        let first = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
+        let first = places_in(&mut made, TITLE.len(), &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
             assert_eq!(*w, other);
             made_now.set(made_now.get() + 1);
         });
@@ -311,7 +371,7 @@ mod tests {
         own.extend(run_id.to_le_bytes());
         assert_eq!(first, own);
         assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
-        assert!(places_in(&mut made, &[], run, |_| unreachable!()).is_empty());
+        assert!(places_in(&mut made, TITLE.len(), &[], run, |_| unreachable!()).is_empty());
         assert_eq!(named(&[]), super::super::blobs::name("compute", root, &[b"code"], ""));
     }
 }

@@ -1544,8 +1544,16 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // Match dynamic sampler eligibility across stages. Keep authored
+            // replacement shader bindings intact.
+            let level = if !translated.replaced && !t.static_samplers.is_empty() {
+                crate::sampler::anisotropy()
+            } else {
+                0
+            };
+            let effective = super::samplers::filtered(&t.static_samplers, level);
+            places.extend(super::samplers::places(&host.device, &effective));
+            for (n, s) in effective.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),

@@ -1032,6 +1032,7 @@ mod tests {
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_SEND_AS_PREPARED_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
+            "LARP_ANISOTROPY",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }

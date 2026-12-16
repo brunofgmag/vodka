@@ -176,13 +176,13 @@ fn pipeline_keys() {
     pin(
         "root parameters and sampler placement",
         [part],
-        "3119c9d4d3c78b845067af373b19acaac42ed62a05d9f8d78ac76c89b43af8ff",
+        "d16578b2c4f5ac1b800d17d9ba5bb3d1a54bdb92212fe37f7ad69effbd87d67b",
     );
     let (part, build) = build.split_at(build.find("name: format!(\"{shaders:?}\").into(),").unwrap());
     pin(
         "compute pipeline construction",
         [part],
-        "3233aa947b7c12f63f4e1502c7970f883864c13c168ab2be80a688187146d74d",
+        "435e7ce0b328b10132fad9cfc1b1ff7d039dca5df268e47c9bdca1523313935f",
     );
     let (part, build) = build.split_at(build.find("let Some(g) = g else {").unwrap());
     pin(
@@ -194,7 +194,7 @@ fn pipeline_keys() {
     pin(
         "mesh pipeline construction",
         [part],
-        "cf3023dabe131e1b6c6560a81071cbfa4a8b7a5cb2ffde3713341c2bfc41ab0e",
+        "f842c0eac528353041ca37b4948e07350372bd2e812fd33735c28fe582133bd8",
     );
     pin(
         "mesh pipeline state",
@@ -210,12 +210,13 @@ fn pipeline_keys() {
         ],
         "891e64c09f9c2377a5f11ea4f108eec54839c913abea7c249bb0e61d1365a792",
     );
+    // Static filtering changes the serialized sampler when explicitly enabled.
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
     pin(
         "static sampler encoding",
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
-        "f99588b336a0e6b8f8b66db2048ef456994e962af844fb600fd60c07dd059fa1",
+        "0dba84bd2466b03f05c6f88164c65d1366a4eb59e80873f38cacd42097045d03",
     );
     // Identical keys still miss if the host bucket or payload format moves.
     pin(

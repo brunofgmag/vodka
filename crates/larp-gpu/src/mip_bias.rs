@@ -210,9 +210,10 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust(crate::sampler::console(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// Apply the independent filtering option even when LOD bias is off.
+/// Both policies leave the title's sampler intact by default.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = crate::sampler::filtered(desc);
     let mode = mode();
     if mode == Mode::Off {
         return desc;
@@ -307,6 +308,48 @@ mod tests {
         // A bias already at the end the offset pushes towards stays.
         let at_min = desc(|w| w[11] = (-16.0f32).to_bits());
         assert_eq!(apply(at_min, -1.0).1, Verdict::Same);
+    }
+
+    #[test]
+    fn console_adjustment_combines_filtering_and_bias_once() {
+        // Both options are read once per process. Isolate them from concurrent tests.
+        const CHILD: &str = "LARP_TEST_CONSOLE_ADJUSTMENT";
+        if std::env::var_os(CHILD).is_none() {
+            for bias in ["off", "0.5", "auto", "auto-soft"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "mip_bias::tests::console_adjustment_combines_filtering_and_bias_once"])
+                    .env(CHILD, "1")
+                    .env("LARP_ANISOTROPY", "16")
+                    .env(SWITCH, bias)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+            }
+            return;
+        }
+        let mut words = [0; 27];
+        words[1..=3].copy_from_slice(&[1, 1, 2]);
+        words[6..=8].fill(1);
+        words[10] = 8.0f32.to_bits();
+        words[11] = (-0.25f32).to_bits();
+        words[12] = (-1.5f32).to_bits();
+        words[16] = 1;
+        set_scale(Some(0.5));
+        let expected = match std::env::var(SWITCH).unwrap().as_str() {
+            "off" => -1.75,
+            "0.5" => -1.25,
+            "auto" => -3.75,
+            "auto-soft" => -2.75,
+            _ => unreachable!(),
+        };
+        let adjusted = adjust_console(&words);
+        assert_eq!(adjusted.MaxAnisotropy, 16);
+        assert_eq!(adjusted.MipLODBias, expected);
+        words[16] = 4;
+        let comparison = adjust_console(&words);
+        assert_eq!(comparison.MaxAnisotropy, crate::sampler::console(&words).MaxAnisotropy);
+        assert_eq!(comparison.MipLODBias, -1.75);
     }
 
     #[test]
