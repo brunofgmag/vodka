@@ -19966,12 +19966,18 @@ mod s_buffer_load_tests {
     /// clamp (`UMin`), `view_shift` guard (`UMax` or `share_view_shift_bounds`),
     /// and constant byte offset.
     fn inspect_raw_f32_loads(dxil: &[u8]) -> Vec<RawLoadInfo> {
-        inspect_loads(dxil).0
+        inspect_loads(dxil).raw
     }
 
-    /// [`inspect_raw_f32_loads`], and the row of each `dx.op.cbufferLoadLegacy.i32`
-    /// call where the code names it (`None`: a row it computes).
-    fn inspect_loads(dxil: &[u8]) -> (Vec<RawLoadInfo>, Vec<Option<i64>>) {
+    #[derive(Debug)]
+    struct Loads {
+        raw: Vec<RawLoadInfo>,
+        /// Literal row of each cbuffer load, or None for a computed row.
+        rows: Vec<Option<i64>>,
+        group_row_with_zero: bool,
+    }
+
+    fn inspect_loads(dxil: &[u8]) -> Loads {
         let start = dxil
             .windows(4)
             .position(|w| w == b"BC\xc0\xde")
@@ -20021,6 +20027,9 @@ mod s_buffer_load_tests {
         enum Def {
             Add(u32, u32),
             Sub(u32, u32),
+            Shl(u32, u32),
+            LShr(u32, u32),
+            Extract(u32),
             Call(String, Vec<u32>),
         }
 
@@ -20110,6 +20119,10 @@ mod s_buffer_load_tests {
                                     defs.insert(inst_id, Def::Add(lhs, rhs));
                                 } else if ops[2] == 1 {
                                     defs.insert(inst_id, Def::Sub(lhs, rhs));
+                                } else if ops[2] == 7 {
+                                    defs.insert(inst_id, Def::Shl(lhs, rhs));
+                                } else if ops[2] == 8 {
+                                    defs.insert(inst_id, Def::LShr(lhs, rhs));
                                 }
                                 inst_id += 1;
                             }
@@ -20129,7 +20142,11 @@ mod s_buffer_load_tests {
                                     inst_id += 1;
                                 }
                             }
-                            3 | 16 | 20 | 26 | 28 | 29 | 38 | 43 | 46 => {
+                            26 => {
+                                defs.insert(inst_id, Def::Extract(inst_id - ops[0] as u32));
+                                inst_id += 1;
+                            }
+                            3 | 16 | 20 | 28 | 29 | 38 | 43 | 46 => {
                                 inst_id += 1;
                             }
                             _ => {}
@@ -20235,7 +20252,25 @@ mod s_buffer_load_tests {
                 }
             })
             .collect();
-        (raw, rows)
+        // Follow the row operand itself. An unrelated load (e.g. the UAV
+        // binding) can already have requested the host zero.
+        let group_row_with_zero = cbuffer_rows.iter().any(|row| {
+            if let Some(Def::LShr(sum, shift)) = defs.get(row)
+                && const_int.get(shift) == Some(&4)
+                && let Some(Def::Add(group, bytes)) = defs.get(sum)
+                && let Some(Def::Call(name, _)) = defs.get(group)
+                && name == "dx.op.groupId.i32"
+                && let Some(Def::Shl(zero, scale)) = defs.get(bytes)
+                && const_int.get(scale) == Some(&4)
+                && let Some(Def::Extract(load)) = defs.get(zero)
+                && let Some(Def::Call(op, args)) = defs.get(load)
+                && op == "dx.op.cbufferLoadLegacy.i32"
+            {
+                return const_int.contains_key(&args[2]);
+            }
+            false
+        });
+        Loads { raw, rows, group_row_with_zero }
     }
 
     enum OffsetKind {
@@ -20245,6 +20280,9 @@ mod s_buffer_load_tests {
         DynamicShifted(u8),
         /// Dynamic `s0 & mask` (upper-bounded by `mask`).
         DynamicMasked(u32),
+        /// Group Y as the byte address, without any root-constant reads.
+        GroupScalar,
+        GroupVector,
         /// Constant offset (`soffset = NULL`).
         Constant,
     }
@@ -20274,7 +20312,9 @@ mod s_buffer_load_tests {
         let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         words.extend_from_slice(&s_load_dwordx4(16, 6));
+        let group = matches!(offset_kind, OffsetKind::GroupScalar | OffsetKind::GroupVector);
         let soffset = match offset_kind {
+            OffsetKind::GroupScalar | OffsetKind::GroupVector => 12,
             OffsetKind::DynamicUnconstrained => 0,
             OffsetKind::DynamicShifted(shift) => {
                 words.push(s_lshl_b32(12, 0, shift));
@@ -20286,11 +20326,16 @@ mod s_buffer_load_tests {
             }
             OffsetKind::Constant => 125, // NULL
         };
-        words.extend_from_slice(&s_buffer_load(op, 32, 16, soffset, offset));
-        for k in 1..count {
-            words.push(s_xor_b32(32, 32, 32 + k));
+        if matches!(offset_kind, OffsetKind::GroupVector) {
+            // buffer_load_dword v0, off, s[16:19], s12
+            words.extend_from_slice(&[0x38 << 26 | 0x0c << 18, 12 << 24 | 4 << 16]);
+        } else {
+            words.extend_from_slice(&s_buffer_load(op, 32, 16, soffset, offset));
+            for k in 1..count {
+                words.push(s_xor_b32(32, 32, 32 + k));
+            }
+            words.push(v_mov_b32(0, 32));
         }
-        words.push(v_mov_b32(0, 32));
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
@@ -20353,7 +20398,7 @@ mod s_buffer_load_tests {
             ],
             used,
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 7 << 1,
+                rsrc2: if group { 12 << 1 | 1 << 8 } else { 7 << 1 },
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -20381,19 +20426,43 @@ mod s_buffer_load_tests {
         shader.dxil
     }
 
-    #[test]
-    fn promoted_cbv_rows_are_unknown_to_the_driver_where_the_host_zero_is_wanted() {
+    fn with_user_zero<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
         struct Restore(Option<bool>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 super::TEST_USER_ZERO.set(self.0);
             }
         }
-        let rows = |zero: bool, kind: OffsetKind| {
-            let _restore = Restore(super::TEST_USER_ZERO.replace(Some(zero)));
+        let _restore = Restore(super::TEST_USER_ZERO.replace(Some(enabled)));
+        f()
+    }
+
+    fn check_computed_cbv(kind: fn() -> OffsetKind) {
+        for enabled in [false, true] {
+            let dxil = with_user_zero(enabled, || {
+                s_buffer_load_dxil(0x08, 1, 0, kind(), false, ResourceType::Cbv)
+            });
+            let loads = inspect_loads(&dxil);
+            assert_eq!(loads.group_row_with_zero, enabled, "{loads:?}");
+        }
+    }
+
+    #[test]
+    fn promoted_cbv_scalar_dword_adds_zero_in_bytes_before_selecting_the_row() {
+        check_computed_cbv(|| OffsetKind::GroupScalar);
+    }
+
+    #[test]
+    fn promoted_cbv_vector_dword_adds_zero_in_bytes_before_selecting_the_row() {
+        check_computed_cbv(|| OffsetKind::GroupVector);
+    }
+
+    #[test]
+    fn promoted_cbv_rows_are_unknown_to_the_driver_where_the_host_zero_is_wanted() {
+        let rows = |zero: bool, kind: OffsetKind| with_user_zero(zero, || {
             // A vector of four from row 2 of the table's constant buffer.
-            inspect_loads(&s_buffer_load_dxil(0x0a, 4, 32, kind, false, ResourceType::Cbv)).1
-        };
+            inspect_loads(&s_buffer_load_dxil(0x0a, 4, 32, kind, false, ResourceType::Cbv)).rows
+        });
         // Without the zero the code names row 2: what NVIDIA's driver may answer stale.
         assert!(rows(false, OffsetKind::Constant).contains(&Some(2)));
         for kind in [|| OffsetKind::Constant, || OffsetKind::DynamicShifted(4)] {
