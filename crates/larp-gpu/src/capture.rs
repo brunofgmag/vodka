@@ -301,7 +301,11 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
 }
 
 fn rgb8(p: &[u8], bgra: bool) -> [u8; 3] {
-    if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }
+    if bgra {
+        [p[2], p[1], p[0]]
+    } else {
+        [p[0], p[1], p[2]]
+    }
 }
 
 fn pixel_span(width: u32, height: u32, pitch: usize, pixel_size: usize) -> Option<usize> {
@@ -309,7 +313,9 @@ fn pixel_span(width: u32, height: u32, pitch: usize, pixel_size: usize) -> Optio
     if row == 0 || row > pitch {
         return None;
     }
-    (height.checked_sub(1)? as usize).checked_mul(pitch)?.checked_add(row)
+    (height.checked_sub(1)? as usize)
+        .checked_mul(pitch)?
+        .checked_add(row)
 }
 
 struct PngRows {
@@ -345,7 +351,11 @@ fn png_rows(
             raw.extend(rgb(pixel));
         }
     }
-    Ok(PngRows { width: w as u32, height: h as u32, raw })
+    Ok(PngRows {
+        width: w as u32,
+        height: h as u32,
+        raw,
+    })
 }
 
 impl PngRows {
@@ -361,9 +371,16 @@ impl PngRows {
         let mut compressed = Vec::new();
         compressed.try_reserve_exact(bound)?;
         compressed.resize(bound, 0);
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        ensure!(rc == zlib_rs::ReturnCode::Ok, "PNG compression failed: {rc:?}");
-        ensure!(idat.len() <= i32::MAX as usize, "capture is too large for a PNG chunk");
+        let (idat, rc) =
+            zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+        ensure!(
+            rc == zlib_rs::ReturnCode::Ok,
+            "PNG compression failed: {rc:?}"
+        );
+        ensure!(
+            idat.len() <= i32::MAX as usize,
+            "capture is too large for a PNG chunk"
+        );
         png.try_reserve_exact(idat.len() + 24)?;
         chunk(&mut png, b"IDAT", idat);
         chunk(&mut png, b"IEND", &[]);
@@ -484,17 +501,30 @@ fn with_read_back<T>(
 ) -> Result<T> {
     let f = footprint.Footprint;
     let pitch = f.RowPitch as usize;
-    let len = pixel_span(f.Width, f.Height, pitch, pixel_size).context("invalid capture footprint")?;
+    let len =
+        pixel_span(f.Width, f.Height, pitch, pixel_size).context("invalid capture footprint")?;
     let offset = usize::try_from(footprint.Offset)?;
     let end = offset
         .checked_add(len)
         .filter(|&n| n <= isize::MAX as usize)
         .context("capture readback range overflow")?;
 
+    // SAFETY: callers wait for the copy to finish. The checked footprint
+    // fits the mapped buffer and the borrow ends before Unmap.
     unsafe {
-        ensure!(end as u64 <= buffer.GetDesc().Width, "short capture readback buffer");
+        ensure!(
+            end as u64 <= buffer.GetDesc().Width,
+            "short capture readback buffer"
+        );
         let mut data = std::ptr::null_mut();
-        buffer.Map(0, Some(&D3D12_RANGE { Begin: offset, End: end }), Some(&mut data))?;
+        buffer.Map(
+            0,
+            Some(&D3D12_RANGE {
+                Begin: offset,
+                End: end,
+            }),
+            Some(&mut data),
+        )?;
         let result = if data.is_null() {
             Err(anyhow::anyhow!("empty capture readback mapping"))
         } else {
