@@ -12,7 +12,7 @@ pub(crate) mod gbuffer;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12Resource};
 
 use crate::host::HostList;
 
@@ -39,6 +39,8 @@ fn fresh_frames() -> u64 {
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
+static SIZES_SEEN: AtomicU64 = AtomicU64::new(0);
+static UPSCALER_SEEN: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
@@ -64,10 +66,38 @@ pub fn ask(on: Option<bool>) {
         Some(false) => 1,
         Some(true) => 2,
     };
+    let was = asked();
     ASKED_OVERRIDE.store(code, Relaxed);
-    if !asked() {
+    let now = asked();
+    if was != now {
+        start_again();
+    }
+    if !now {
         release_guides();
     }
+}
+
+fn start_again() {
+    FAILED_IN_A_ROW.store(0, Relaxed);
+    if GIVEN_UP.swap(false, Relaxed) {
+        tracing::info!("Ray Reconstruction: failures forgotten, tried again");
+    }
+}
+
+pub(crate) fn on_size_changed(sizes: u64) {
+    if SIZES_SEEN.swap(sizes, Relaxed) != sizes {
+        start_again();
+    }
+}
+
+pub(crate) fn on_upscaler_changed(upscaler: u64) {
+    if UPSCALER_SEEN.swap(upscaler, Relaxed) != upscaler {
+        start_again();
+    }
+}
+
+fn on_graphics_queue(kind: Option<u32>) -> bool {
+    kind == Some(D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32)
 }
 
 pub fn asked() -> bool {
@@ -90,7 +120,7 @@ pub fn status() -> String {
         return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();
     }
     if GIVEN_UP.load(Relaxed) {
-        return "Fell back to DLSS SR after driver refusals.".to_owned();
+        return "Fell back to DLSS SR after driver refusals; it tries again when the size, the upscaler or this switch changes.".to_owned();
     }
     if !asked() {
         return "Off (DLSS Super Resolution active).".to_owned();
@@ -317,6 +347,18 @@ pub(crate) struct View {
 }
 
 impl View {
+    pub(crate) fn of_camera(camera: &crate::dlssfg::View) -> View {
+        let mut view_to_world = crate::dlssfg::single(&camera.to_world);
+        let [x, y, z, _] = view_to_world[3];
+        view_to_world[3] = [0.0, 0.0, 0.0, 1.0];
+        View {
+            world_to_view: crate::dlssfg::single(&camera.from_world),
+            view_to_world,
+            position: [x, y, z],
+            scale: [camera.to_clip[0][0] as f32, camera.to_clip[1][1] as f32],
+        }
+    }
+
     pub(crate) fn of_constants(words: &[u32]) -> Option<View> {
         if words.len() < 51 {
             return None;
@@ -383,11 +425,12 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
 }
 
-fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
-    if camera_off() {
-        return None;
-    }
-    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+pub(crate) fn camera_view(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<View> {
+    crate::dlssfg::dispatch_view(planes, fov, depth_inverted).as_ref().map(View::of_camera)
+}
+
+fn probed_view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
+    let (v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
     if !fresh.contains(&frame) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -395,6 +438,14 @@ fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
         }
         return None;
     }
+    Some(v)
+}
+
+fn view(camera: Option<View>, fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
+    if camera_off() {
+        return None;
+    }
+    let mut v = camera.or_else(|| probed_view(fresh))?;
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -449,7 +500,7 @@ pub(crate) fn release_guides() {
 pub(crate) fn eval_failed(code: u32) {
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
-        tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");
+        tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR until the render size, the upscaler or Ray Reconstruction's switch changes");
     }
 }
 
@@ -506,15 +557,42 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
+fn hit_texture(
+    list: &HostList,
+    fresh: &std::ops::RangeInclusive<u64>,
+    held: &mut Vec<crate::resource::Held>,
+) -> Option<ID3D12Resource> {
+    if hit_off() {
+        return None;
+    }
+    let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = noted
+        .filter(|(_, frame)| fresh.contains(frame))
+        .and_then(|(res, _)| prepared_texture(list, res, "specular hit distance", held, [1, 1]).ok())
+        .filter(|tex| matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54));
+    if taken.is_none() && noted.is_some() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("Ray Reconstruction: specular hit distance not taken (stale frame, unreadable, or not R32/R16 float); hit output absent (said once)");
+        }
+    }
+    taken
+}
+
 pub(crate) fn gather(
     list: &HostList,
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    queue: Option<u32>,
+    camera: impl FnOnce() -> Option<View>,
     refused: impl FnOnce(bool) -> bool,
 ) -> Option<Guides> {
     if !ready() {
         return None;
+    }
+    if !on_graphics_queue(queue) {
+        return fallback("the title's command list is not a graphics (DIRECT) one");
     }
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
@@ -546,28 +624,13 @@ pub(crate) fn gather(
         return None;
     }
     let mut held = Vec::new();
-    let mut hit_tex = None;
-    if !hit_off() {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
-            && fresh.contains(&frame)
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
-        {
-            hit_tex = Some(tex);
-        }
-        if hit_tex.is_none() && noted.is_some() {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!("Ray Reconstruction: specular hit distance not taken (stale frame, unreadable, or not R32/R16 float); hit output absent (said once)");
-            }
-        }
-    }
+    let hit_tex = hit_texture(list, &fresh, &mut held);
+
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view(&fresh);
+    let view = view(camera(), &fresh);
     if converted {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -808,5 +871,183 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    static GLOBALS: Mutex<()> = Mutex::new(());
+
+    fn globals() -> std::sync::MutexGuard<'static, ()> {
+        GLOBALS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn give_up() {
+        for _ in 0..GIVE_UP_AFTER {
+            eval_failed(0);
+        }
+        assert!(GIVEN_UP.load(Relaxed));
+    }
+
+    #[test]
+    fn switching_ray_reconstruction_either_way_forgives_the_give_up() {
+        let _guard = globals();
+        for (first, then) in [(false, true), (true, false)] {
+            ask(Some(first));
+            give_up();
+            ask(Some(first));
+            assert!(GIVEN_UP.load(Relaxed), "asking for what is already asked forgives nothing");
+            ask(Some(then));
+            assert!(!GIVEN_UP.load(Relaxed));
+            assert_eq!(FAILED_IN_A_ROW.load(Relaxed), 0);
+        }
+        ask(None);
+    }
+
+    #[test]
+    fn a_new_render_size_forgives_the_give_up() {
+        let _guard = globals();
+        on_size_changed(100);
+        give_up();
+        on_size_changed(100);
+        assert!(GIVEN_UP.load(Relaxed), "the same sizes forgive nothing");
+        on_size_changed(200);
+        assert!(!GIVEN_UP.load(Relaxed));
+        assert_eq!(FAILED_IN_A_ROW.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_new_upscaler_forgives_the_give_up() {
+        let _guard = globals();
+        on_upscaler_changed(1);
+        give_up();
+        on_upscaler_changed(1);
+        assert!(GIVEN_UP.load(Relaxed), "the same upscaler forgives nothing");
+        on_upscaler_changed(2);
+        assert!(!GIVEN_UP.load(Relaxed));
+        assert_eq!(FAILED_IN_A_ROW.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn forgiving_restarts_the_count_of_failures_before_a_give_up() {
+        let _guard = globals();
+        on_size_changed(300);
+        for _ in 0..GIVE_UP_AFTER - 1 {
+            eval_failed(0);
+        }
+        on_size_changed(400);
+        for _ in 0..GIVE_UP_AFTER - 1 {
+            eval_failed(0);
+        }
+        assert!(!GIVEN_UP.load(Relaxed), "{} failures in a row, then a new size, then as many again", GIVE_UP_AFTER - 1);
+        eval_failed(0);
+        assert!(GIVEN_UP.load(Relaxed), "the count carries on past that");
+        on_size_changed(500);
+    }
+
+    #[test]
+    fn only_a_graphics_queue_list_may_write_the_guides() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY};
+        assert!(on_graphics_queue(Some(D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32)));
+        assert!(!on_graphics_queue(Some(D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32)));
+        assert!(!on_graphics_queue(Some(D3D12_COMMAND_LIST_TYPE_COPY.0 as u32)));
+        assert!(!on_graphics_queue(None));
+    }
+
+    fn known_camera() -> (crate::dlssfg::Camera, [f32; 3], [[f32; 3]; 3]) {
+        let (right, up, back) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let at = [12.5, -34.25, 7.75];
+        let row = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
+        let camera = crate::dlssfg::Camera {
+            matrix: [row(right, 0.0), row(up, 0.0), row(back, 0.0), row(at, 1.0)],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 60.0,
+            aspect: 16.0 / 9.0,
+        };
+        (camera, at, [right, up, back])
+    }
+
+    fn known_view() -> View {
+        let (camera, _, _) = known_camera();
+        let dispatched = crate::dlssfg::View::of_dispatch(&camera, [0.1, 1000.0], 60f32.to_radians(), false).expect("a valid camera");
+        View::of_camera(&dispatched)
+    }
+
+    fn through(point: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 4] {
+        let p = [point[0], point[1], point[2], 1.0];
+        std::array::from_fn(|j| (0..4).map(|i| p[i] * m[i][j]).sum())
+    }
+
+    fn assert_near(actual: &[f32], expected: &[f32]) {
+        assert!(actual.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-4), "got {actual:?}, want {expected:?}");
+    }
+
+    #[test]
+    fn the_title_camera_makes_the_view_ray_reconstruction_expects() {
+        let (_, at, [right, up, back]) = known_camera();
+        let view = known_view();
+        let offset = |axis: [f32; 3], by: f32| [0, 1, 2].map(|i| at[i] + axis[i] * by);
+        assert_near(&through(at, &view.world_to_view), &[0.0, 0.0, 0.0, 1.0]);
+        assert_near(&through(offset(right, 2.0), &view.world_to_view), &[2.0, 0.0, 0.0, 1.0]);
+        assert_near(&through(offset(up, 5.0), &view.world_to_view), &[0.0, 5.0, 0.0, 1.0]);
+        assert_near(&through(offset(back, -3.0), &view.world_to_view), &[0.0, 0.0, -3.0, 1.0]);
+        for (row, axis) in [right, up, back].into_iter().enumerate() {
+            assert_near(&view.view_to_world[row][..3], &axis);
+            assert_eq!(view.view_to_world[row][3], 0.0);
+        }
+        assert_eq!(view.view_to_world[3], [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(view.position, at);
+        let half = 30f32.to_radians().tan();
+        assert_near(&view.scale, &[1.0 / (half * 16.0 / 9.0), 1.0 / half]);
+    }
+
+    #[test]
+    fn a_camera_the_dispatch_does_not_name_gives_no_view() {
+        let (camera, _, _) = known_camera();
+        let fov = 60f32.to_radians();
+        let of = |planes, fov| crate::dlssfg::View::of_dispatch(&camera, planes, fov, false);
+        assert!(of([0.1, 1000.0], fov).is_some());
+        assert!(of([1000.0, 0.1], fov).is_some(), "the planes may come either way round");
+        assert!(of([0.1, 500.0], fov).is_none(), "another far plane");
+        assert!(of([0.2, 1000.0], fov).is_none(), "another near plane");
+        assert!(of([0.1, 1000.0], 70f32.to_radians()).is_none(), "another field of view");
+    }
+
+    #[test]
+    fn the_title_camera_and_the_dispatch_probe_make_the_same_view() {
+        let view = known_view();
+        let mut words = vec![0u32; 51];
+        for row in 0..3 {
+            for col in 0..4 {
+                words[row * 4 + col] = view.world_to_view[row][col].to_bits();
+                words[32 + row * 4 + col] = view.view_to_world[row][col].to_bits();
+            }
+        }
+        words[15] = 1.0f32.to_bits();
+        words[47] = 1.0f32.to_bits();
+        words[16] = view.scale[0].to_bits();
+        words[21] = view.scale[1].to_bits();
+        for i in 0..3 {
+            words[48 + i] = view.position[i].to_bits();
+        }
+        let probed = View::of_constants(&words).expect("probe constants of the same camera");
+        for row in 0..4 {
+            assert_near(&probed.world_to_view[row], &view.world_to_view[row]);
+            assert_near(&probed.view_to_world[row], &view.view_to_world[row]);
+        }
+        assert_near(&probed.position, &view.position);
+        assert_near(&probed.scale, &view.scale);
+    }
+
+    #[test]
+    fn the_title_camera_comes_before_the_dispatch_probe() {
+        let _guard = globals();
+        let camera = known_view();
+        let probed = View { position: [1.0, 2.0, 3.0], ..camera };
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((probed, 5));
+        assert_eq!(view(Some(camera), &(4..=6)), Some(camera));
+        assert_eq!(view(None, &(4..=6)), Some(probed), "the probe is the fallback");
+        assert_eq!(view(None, &(7..=9)), None, "a stale probe is no fallback");
+        assert_eq!(view(Some(camera), &(7..=9)), Some(camera), "the camera does not go stale with the probe");
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert_eq!(view(None, &(4..=6)), None);
     }
 }

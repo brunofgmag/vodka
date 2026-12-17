@@ -461,6 +461,7 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
     }
     let texture = texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
     crate::hostmem::committed(crate::hostmem::Pool::RayReconstruction, &DEFAULT_HEAP, &texture);
+    crate::residency::set_resource(device, &texture, crate::residency::Priority::Critical);
     Ok(texture)
 }
 
@@ -548,6 +549,8 @@ fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (SmallVec<[Texture; 5
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 
+const ZONE: &str = "layer: Ray Reconstruction guides";
+
 pub(super) fn record(
     list: &HostList,
     render: [u32; 2],
@@ -573,6 +576,7 @@ pub(super) fn record(
     list.keep(&heap);
 
     let (to_uav, to_srv) = barriers_for(&present);
+    crate::cardzones::own(list, ZONE);
     list.note_gpu_work();
     record_textures(&list.list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
@@ -771,6 +775,34 @@ mod tests {
             Ok::<_, ()>((g, made.len() as u32))
         })
         .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn guide_textures_are_made_with_critical_residency_priority() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device missing");
+        let before = crate::residency::priority_counts();
+        let _texture = create_texture(&device, [64, 32], FORMAT).expect("a guide texture");
+        let after = crate::residency::priority_counts();
+        assert_eq!(after[0] - before[0], 1, "one Critical priority set for the guide");
+        assert_eq!(after[1..].iter().zip(&before[1..]).map(|(a, b)| a - b).sum::<u64>(), 0, "no other tier set, no failure");
+    }
+
+    #[test]
+    fn the_conversion_is_recorded_under_a_card_zone_of_its_own() {
+        const SOURCE_FILE: &str = include_str!("convert.rs");
+        let body = &SOURCE_FILE[SOURCE_FILE.find("pub(super) fn record(").expect("record")..];
+        let zone = body.find("crate::cardzones::own(list, ZONE);").expect("record names the zone");
+        let first_work = body.find("list.note_gpu_work();").expect("record's work");
+        assert!(zone < first_work, "the zone opens before the conversion's first work");
+        assert_eq!(ZONE, "layer: Ray Reconstruction guides");
+        for evaluation in ["layer: DLSS Ray Reconstruction", "layer: DLSS upscale"] {
+            assert_ne!(ZONE, evaluation);
+        }
     }
 
     #[test]

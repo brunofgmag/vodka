@@ -381,6 +381,7 @@ pub fn resetting() {
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
+    crate::rr::on_upscaler_changed(u64::from(upscaler_of(asked)));
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -1952,7 +1953,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
     }
-    SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
+    let sizes = pack_sizes([render[0], render[1], upscale[0], upscale[1]]);
+    SIZES.store(sizes, Relaxed);
+    crate::rr::on_size_changed(sizes);
     if upscale[0] > 0 && render[0] > 0 {
         crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
@@ -2108,8 +2111,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         });
 
         let refused = |packed| rr_refused(&ctx.rr_feature, request, packed);
+        let queue = crate::list::kind_of(title_list);
+        let camera = || crate::rr::camera_view(planes, fov, depth_inverted);
         if let Some(guides) =
-            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), refused)
+            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), queue, camera, refused)
         {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);

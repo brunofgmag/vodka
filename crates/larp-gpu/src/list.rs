@@ -298,6 +298,15 @@ pub(crate) fn with_recording<R>(
     Some(f(host, &mut list.state))
 }
 
+pub(crate) fn kind_of(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    let table = unsafe { this.cast::<*const ()>().read() };
+    let ours = [&LIST_FUNCTIONS, &NEWER_LIST_FUNCTIONS, &THIN_FUNCTIONS, &NEWER_THIN_FUNCTIONS];
+    ours.iter().any(|ours| table == ours.0.as_ptr().cast()).then(|| unsafe { (*this.cast::<List>()).kind })
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
@@ -3326,5 +3335,25 @@ mod lease_tests {
             counted,
             "a spare that was freed is not counted"
         );
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::{Made, This, boxed, kind_of};
+
+    #[test]
+    fn the_kind_of_a_list_of_ours_is_the_type_it_was_made_with() {
+        for kind in [0, 2, 3] {
+            let list = boxed(kind, std::ptr::null(), Made::Front);
+            assert_eq!(kind_of(std::ptr::from_ref(&*list).cast()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn a_list_that_is_not_ours_has_no_kind() {
+        let foreign: [usize; 4] = [0x1000, 0, 0, 0];
+        assert_eq!(kind_of(foreign.as_ptr().cast()), None);
+        assert_eq!(kind_of(std::ptr::null::<()>() as This), None);
     }
 }
