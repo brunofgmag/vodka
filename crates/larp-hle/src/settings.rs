@@ -224,6 +224,16 @@ fn parse_color_filter_env(text: &str) -> Option<f64> {
     (percent.is_finite() && (0.0..=100.0).contains(&percent)).then_some(percent)
 }
 
+fn parse_title_denoisers_env(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().replace(['_', '-'], " ").as_str() {
+        "on" | "1" | "true" | "yes" => Some(0.0),
+        "reflections" => Some(1.0),
+        "reflections raw" => Some(2.0),
+        "off" | "0" | "false" | "no" => Some(3.0),
+        _ => None,
+    }
+}
+
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     let t = text.trim();
     let v = if let Some(pct) = t.strip_suffix('%') {
@@ -318,6 +328,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::PanelScale => parse_panel_scale_env(&text),
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
         Target::TreeFix | Target::Lod(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::TitleDenoisers => parse_title_denoisers_env(&text),
         Target::ColorFilter => parse_color_filter_env(&text),
     };
     match value {
@@ -390,7 +401,7 @@ fn ours(target: Target, value: Option<f64>) {
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
         // Read once, before the title runs, by `apps/larp` through [`start_value`].
-        Target::TreeFix | Target::Lod(_) => {}
+        Target::TreeFix | Target::TitleDenoisers | Target::Lod(_) => {}
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -436,6 +447,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::Field { .. }
         | Target::OutputSize { .. }
         | Target::TreeFix
+        | Target::TitleDenoisers
         | Target::Lod(_) => String::new(),
     }
 }
@@ -951,6 +963,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RainFix
             | Target::PerfAlerts
             | Target::TreeFix
+            | Target::TitleDenoisers
             | Target::Lod(_) => None,
         }
     }
@@ -998,6 +1011,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RainFix
             | Target::PerfAlerts
             | Target::TreeFix
+            | Target::TitleDenoisers
             | Target::Lod(_) => {}
         }
     }
@@ -1701,6 +1715,32 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_denoisers_takes_its_four_values_from_the_file_and_the_variable() {
+        let def = SETTINGS.iter().find(|d| d.target == Target::TitleDenoisers).unwrap();
+        assert_eq!(def.key, "title_denoisers");
+        assert_eq!(def.env, Some("LARP_TITLE_DENOISERS"));
+        assert_eq!(parse(def, "on"), Some(Some(0)));
+        assert_eq!(parse(def, "Reflections"), Some(Some(1)));
+        assert_eq!(parse(def, "reflections raw"), Some(Some(2)));
+        assert_eq!(parse(def, "off"), Some(Some(3)));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "boost"), None);
+        for on in ["on", " ON ", "1", "true", "yes"] {
+            assert_eq!(parse_title_denoisers_env(on), Some(0.0), "{on:?}");
+        }
+        assert_eq!(parse_title_denoisers_env(" reflections "), Some(1.0));
+        for raw in ["reflections raw", "reflections_raw", " REFLECTIONS-RAW "] {
+            assert_eq!(parse_title_denoisers_env(raw), Some(2.0), "{raw:?}");
+        }
+        for off in ["off", " OFF ", "0", "false", "no"] {
+            assert_eq!(parse_title_denoisers_env(off), Some(3.0), "{off:?}");
+        }
+        for junk in ["", "2", "3", "boost"] {
+            assert_eq!(parse_title_denoisers_env(junk), None, "{junk:?}");
+        }
+    }
 
     /// The hold writes only when the title's value differs from what was
     /// asked for: a correction says its line once, an equal value and a run

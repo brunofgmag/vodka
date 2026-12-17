@@ -27,10 +27,9 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Checked offsets for the button prompt hook.
     pub key_prompts: prompts::HookOffsets,
-    /// Spatial reflection and shadow denoisers replaced by DLSS Ray Reconstruction.
     pub denoiser_filters: &'static [CodePatch],
-    /// Temporal reflection and GI history, disabled only by LARP_TITLE_DENOISERS=0.
-    pub denoiser_histories: &'static [CodePatch],
+    pub denoiser_reflection_histories: &'static [CodePatch],
+    pub denoiser_gi_histories: &'static [CodePatch],
 }
 
 /// Builds for which we have checked denoiser offsets.
@@ -55,10 +54,10 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             name: "reflections: blur count 0",
             rva: 0x1ee_d726,
             expect: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
-            write: &[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00],
+            write: &[0xb9, 0x00, 0x00, 0x00, 0x00, 0x90],
         },
     ],
-    denoiser_histories: &[
+    denoiser_reflection_histories: &[
         CodePatch {
             name: "reflections: history length 1",
             rva: 0x358_e470,
@@ -77,13 +76,13 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],
             write: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
         },
-        CodePatch {
-            name: "GI: camera cut each frame",
-            rva: 0x22_a3e9,
-            expect: &[0x0f, 0x44, 0xd1],
-            write: &[0x0f, 0x1f, 0x00],
-        },
     ],
+    denoiser_gi_histories: &[CodePatch {
+        name: "GI: camera cut each frame",
+        rva: 0x22_a3e9,
+        expect: &[0x0f, 0x44, 0xd1],
+        write: &[0x0f, 0x1f, 0x00],
+    }],
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
@@ -97,13 +96,59 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
 mod tests {
     use super::*;
 
+    fn denoiser_patches(build: &KnownBuild) -> impl Iterator<Item = &CodePatch> {
+        build
+            .denoiser_filters
+            .iter()
+            .chain(build.denoiser_reflection_histories)
+            .chain(build.denoiser_gi_histories)
+    }
+
+    fn flag_neutral_length(code: &[u8]) -> Option<usize> {
+        match code {
+            [0x90, ..] => Some(1),
+            [0x0f, 0x1f, 0x00, ..] => Some(3),
+            [0x0f, 0x1f, 0x40, _, ..] => Some(4),
+            [0x0f, 0x1f, 0x44, 0x00, _, ..] => Some(5),
+            [0x66, 0x0f, 0x1f, 0x44, 0x00, _, ..] => Some(6),
+            [0xb8..=0xbf, _, _, _, _, ..] => Some(5),
+            [0xc6, 0x05, _, _, _, _, _, ..] => Some(7),
+            _ => None,
+        }
+    }
+
+    fn keeps_flags(mut code: &[u8]) -> bool {
+        while !code.is_empty() {
+            match flag_neutral_length(code) {
+                Some(len) => code = &code[len..],
+                None => return false,
+            }
+        }
+        true
+    }
+
     #[test]
     fn denoiser_patches_match_lengths() {
         for build in KNOWN_BUILDS {
-            for patch in build.denoiser_filters.iter().chain(build.denoiser_histories) {
+            for patch in denoiser_patches(build) {
                 assert!(!patch.write.is_empty(), "{}", patch.name);
                 assert_eq!(patch.expect.len(), patch.write.len(), "{}", patch.name);
             }
         }
+    }
+
+    #[test]
+    fn denoiser_patches_leave_the_flags_the_title_branches_on() {
+        for build in KNOWN_BUILDS {
+            for patch in denoiser_patches(build) {
+                assert!(keeps_flags(patch.write), "{}: {:02x?}", patch.name, patch.write);
+            }
+        }
+    }
+
+    #[test]
+    fn flag_setting_writes_are_refused() {
+        assert!(!keeps_flags(&[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00]));
+        assert!(keeps_flags(&[0xb9, 0x00, 0x00, 0x00, 0x00, 0x90]));
     }
 }

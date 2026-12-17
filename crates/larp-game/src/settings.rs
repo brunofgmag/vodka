@@ -102,6 +102,7 @@ pub enum Target {
     /// Instanced vegetation (trees, bushes, foliage, clutter) drawn as full models further out
     /// (`apps/larp` `lod`): 0 off, else the multiplier of each batch's own distances.
     TreeFix,
+    TitleDenoisers,
     /// One of the layer's distance multipliers ([`Lod`]), applied as the title starts
     /// (`apps/larp` `lod`): 1 the title's own.
     Lod(Lod),
@@ -155,6 +156,7 @@ impl Target {
             Target::ColorFilter => Some("0%"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::TreeFix => Some("off"),
+            Target::TitleDenoisers => Some("on"),
             Target::Lod(_) => Some("100%"),
         }
     }
@@ -190,6 +192,7 @@ impl Target {
             | Target::RainFix
             | Target::PerfAlerts
             | Target::TreeFix
+            | Target::TitleDenoisers
             | Target::Lod(_) => false,
         }
     }
@@ -436,6 +439,7 @@ const HDR_LEVELS: &[Choice] = numbers![
 const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
 
 const TREE_FIX: &[Choice] = &[c("off", 0.0), c("150%", 1.5), c("200%", 2.0), c("300%", 3.0), c("400%", 4.0)];
+const TITLE_DENOISERS: &[Choice] = &[c("on", 0.0), c("reflections", 1.0), c("reflections raw", 2.0), c("off", 3.0)];
 const LOD_SCALE: &[Choice] = &[c("100%", 1.0), c("150%", 1.5), c("200%", 2.0), c("300%", 3.0), c("400%", 4.0)];
 
 const fn lod(key: &'static str, label: &'static str, about: &'static str, which: Lod) -> Setting {
@@ -683,6 +687,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "title_denoisers",
+        page: Page::Untested,
+        label: "Title RT denoisers",
+        about: "Experimental, game build 1.0.2.1 only. Needs Ray Reconstruction on at start. Switches off the game's own ray-tracing denoisers so Ray Reconstruction does that work instead. Reflections: reflection spatial filters off. Reflections raw: reflection history off too. Off: GI history off too. On: the game keeps its denoisers.",
+        target: Target::TitleDenoisers,
+        choices: TITLE_DENOISERS,
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_TITLE_DENOISERS"),
     },
     Setting {
         key: "neural_rendering",

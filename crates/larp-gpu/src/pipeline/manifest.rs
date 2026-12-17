@@ -181,6 +181,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Skips the lens flare's draws while it runs; its pipelines are the same.
     "LARP_LENS_FLARE",
     "LARP_TREE_FIX",
+    "LARP_TITLE_DENOISERS",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
     "LARP_MEM_LOG",
@@ -1047,7 +1048,7 @@ mod tests {
             "LARP_XMEM_SMALL_ARENA", "LARP_RESIDENCY_PRIORITY", "LARP_FRAME_GENERATION_UI", "LARP_P11_SCENE_UAV",
             "LARP_DS_SPEAKER", "LARP_DS_SPEAKER_GAIN_DB", "LARP_DS_POLICE_RADIO", "LARP_DS_FULL_POWER",
             "LARP_HAPTICS_PS5_LAYERS", "LARP_HAPTICS_LEVEL_DB", "LARP_HAPTICS_RUMBLE_MIX", "LARP_DS_RUMBLE_V2",
-            "LARP_DS_BT_HAPTICS", "LARP_DS_BT_MIN_RATE", "LARP_DS_BT_GAIN_DB", "LARP_DS_BT_SHORT", "LARP_TREE_FIX",
+            "LARP_DS_BT_HAPTICS", "LARP_DS_BT_MIN_RATE", "LARP_DS_BT_GAIN_DB", "LARP_DS_BT_SHORT", "LARP_TREE_FIX", "LARP_TITLE_DENOISERS",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));

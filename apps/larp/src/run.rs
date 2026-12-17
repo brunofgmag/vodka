@@ -481,37 +481,71 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     Ok(hooked && dlss::rr_at_start() && larp_hle::rr::asked())
 }
 
-fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleDenoisers {
+    On,
+    Reflections,
+    ReflectionsRaw,
+    Off,
+}
+
+impl TitleDenoisers {
+    fn from_setting(value: Option<f64>) -> Self {
+        match value.map(|v| v.round() as i64) {
+            Some(1) => Self::Reflections,
+            Some(2) => Self::ReflectionsRaw,
+            Some(3) => Self::Off,
+            _ => Self::On,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Reflections => "reflections (reflection spatial filters off)",
+            Self::ReflectionsRaw => "reflections raw (reflection spatial filters and history off)",
+            Self::Off => "off (reflection spatial filters, reflection and GI history off)",
+        }
+    }
+
+    fn patches(self, build: &larp_game::KnownBuild) -> Vec<&'static [larp_game::CodePatch]> {
+        match self {
+            Self::On => vec![],
+            Self::Reflections => vec![build.denoiser_filters],
+            Self::ReflectionsRaw => vec![build.denoiser_filters, build.denoiser_reflection_histories],
+            Self::Off => vec![build.denoiser_filters, build.denoiser_reflection_histories, build.denoiser_gi_histories],
+        }
+    }
+}
+
+fn apply_denoiser_patches(hash: &str, base: usize, rr_at_start: bool) {
+    let mode = TitleDenoisers::from_setting(larp_hle::settings::start_value(larp_game::settings::Target::TitleDenoisers));
+    if mode == TitleDenoisers::On {
+        return;
+    }
+    if !rr_at_start {
+        println!("dlss           title RT denoisers: kept on (Ray Reconstruction is not on at start to take their place)");
+        tracing::warn!(mode = mode.label(), "dlss: title_denoisers asks the title's RT denoisers off, but Ray Reconstruction is not on at start; they are kept on");
+        return;
+    }
     let Some(build) = larp_game::identify(hash) else {
+        tracing::warn!(mode = mode.label(), "dlss: title_denoisers has patches for build 1.0.2.1 only; the title's RT denoisers are kept on");
         return;
     };
-    let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
-    let setting = setting.trim();
-    // Keep the title's reflection & shadow denoisers intact by default even
-    // when Ray Reconstruction is active: disabling the reflection spatial
-    // filters causes car-window red/salmon reflection artifacts and up to
-    // 16-34% reflective-scene GPU regressions (PR #930 A/B). Explicit opt-in
-    // remains available via `LARP_TITLE_DENOISERS=0` or `=reflections`.
-    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "0" {
-        ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
-    } else if setting.eq_ignore_ascii_case("reflections") {
-        ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
-    } else {
-        ("", &[])
-    };
     let mut patched = 0usize;
-    for list in lists {
-        for p in *list {
+    let mut total = 0usize;
+    for list in mode.patches(build) {
+        for p in list {
+            total += 1;
             // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
             match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
                 Ok(()) => patched += 1,
-                Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "{why}: denoiser patch skipped: {e}"),
+                Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "dlss: title denoiser patch skipped: {e}"),
             }
         }
     }
-    if patched > 0 {
-        println!("dlss           {why}: patched {patched} title denoiser site(s)");
-    }
+    println!("dlss           title RT denoisers: {} ({patched}/{total} patches applied)", mode.label());
+    tracing::info!(mode = mode.label(), patched, total, "dlss: title RT denoiser patches");
 }
 
 /// The debugging aids (README): scheduled stack dumps.
@@ -643,5 +677,31 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TitleDenoisers;
+
+    #[test]
+    fn title_denoiser_modes_patch_growing_sets() {
+        let build = &larp_game::KNOWN_BUILDS[0];
+        let count = |mode: TitleDenoisers| mode.patches(build).iter().map(|list| list.len()).sum::<usize>();
+        assert_eq!(TitleDenoisers::from_setting(None), TitleDenoisers::On);
+        assert_eq!(TitleDenoisers::from_setting(Some(0.0)), TitleDenoisers::On);
+        assert_eq!(TitleDenoisers::from_setting(Some(1.0)), TitleDenoisers::Reflections);
+        assert_eq!(TitleDenoisers::from_setting(Some(2.0)), TitleDenoisers::ReflectionsRaw);
+        assert_eq!(TitleDenoisers::from_setting(Some(3.0)), TitleDenoisers::Off);
+        assert_eq!(count(TitleDenoisers::On), 0);
+        assert_eq!(count(TitleDenoisers::Reflections), build.denoiser_filters.len());
+        assert_eq!(
+            count(TitleDenoisers::ReflectionsRaw),
+            build.denoiser_filters.len() + build.denoiser_reflection_histories.len()
+        );
+        assert_eq!(
+            count(TitleDenoisers::Off),
+            build.denoiser_filters.len() + build.denoiser_reflection_histories.len() + build.denoiser_gi_histories.len()
+        );
     }
 }
