@@ -1205,21 +1205,46 @@ extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a
     result
 }
 
+static REBUILDS_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn free_head(descriptor_global: usize, r: &larp_game::hooks::RecordPool) -> Option<u64> {
+    let descriptor: usize = unsafe { global(descriptor_global) };
+    (descriptor != 0).then(|| unsafe { global::<u64>(descriptor + r.free_at) })
+}
+
+fn pool_is_empty(free_head: Option<u64>, free_end: u64) -> bool {
+    free_head.is_some_and(|head| head & free_end == free_end)
+}
+
+fn rebuild_deferred() {
+    let count = REBUILDS_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        tracing::warn!(
+            deferred = count,
+            "heap events: the title's 48-byte record pool is empty; a record rebuild is put off until one is freed (the crash at title+0x4f3fc13)"
+        );
+    }
+}
+
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
 /// the index it returns (passed back).
 extern "system" fn record_rebuilt(set: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize) -> u64 = unsafe { original(RECORD_REBUILD) };
-    if !heapfeed::on() {
-        return original(set);
-    }
     let Some((t, image)) = TABLE.get() else {
         return original(set);
     };
     let r = &t.record_pool;
-    // SAFETY: the set the title passed, alive for this call.
-    let writes = set != 0 && unsafe { load::<i64>(set + r.rebuild_at) } < 0;
+    let rebuild = if set == 0 { 0 } else { unsafe { load::<i64>(set + r.rebuild_at) } };
+    let writes = rebuild < 0;
+    if writes && pool_is_empty(unsafe { free_head(image + r.pool, r) }, r.free_end) {
+        rebuild_deferred();
+        return rebuild as u64 & r.index_mask;
+    }
+    if !heapfeed::on() {
+        return original(set);
+    }
     let result = original(set);
     if writes {
         // SAFETY: the title's global, the pool's descriptor (read only when
@@ -1689,5 +1714,65 @@ mod tests {
         println!(
             "card-range scratch A/B ({FRAMES} flips): fresh Vec = {fresh_ms:.2} ms; reused Vec = {reused_ms:.2} ms"
         );
+    }
+}
+
+#[cfg(test)]
+mod record_pool_tests {
+    use super::{ORIGINALS, RECORD_REBUILD, REBUILDS_DEFERRED, TABLE, pool_is_empty, record_rebuilt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    static CALLED: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn title_rebuild(set: usize) -> u64 {
+        CALLED.fetch_add(1, Ordering::SeqCst);
+        if set != 0 {
+            unsafe { ((set + 16) as *mut i64).write_unaligned(7) };
+        }
+        7
+    }
+
+    #[test]
+    fn a_free_list_at_its_end_mark_is_empty() {
+        assert!(pool_is_empty(Some(0x1_FFFF), 0x1_FFFF));
+        assert!(pool_is_empty(Some(0xFFFF_FFFC_0003_FFFF), 0x1_FFFF));
+        assert!(!pool_is_empty(Some(0x1_FFFE), 0x1_FFFF));
+        assert!(!pool_is_empty(Some(0), 0x1_FFFF));
+        assert!(!pool_is_empty(None, 0x1_FFFF));
+    }
+
+    #[test]
+    fn a_rebuild_with_the_pool_empty_is_put_off_and_the_title_is_not_called() {
+        let events = larp_game::hooks::hooks(HASH).and_then(|h| h.heap_events).expect("heap events of 1.0.2.1");
+        let r = events.record_pool;
+        let descriptor: *mut u64 = Box::into_raw(Box::new([0u64; 8])).cast();
+        let descriptor_global = Box::into_raw(Box::new(descriptor as usize)) as usize;
+        assert!(TABLE.set((events, descriptor_global.wrapping_sub(r.pool))).is_ok());
+        ORIGINALS[RECORD_REBUILD].store(title_rebuild as *const () as usize, Ordering::Release);
+        let set: *mut i64 = Box::into_raw(Box::new([0i64; 4])).cast();
+        let set_at = set as usize;
+        let free_head = |head: u64| unsafe { descriptor.add(r.free_at / 8).write_volatile(head) };
+        let rebuild_word = |word: i64| unsafe { set.add(r.rebuild_at / 8).write_volatile(word) };
+        let pending = (0x8000_0000_0000_0000u64 | 0x12_3456) as i64;
+
+        free_head(0xFFFF_FFFC_0001_FFFF);
+        rebuild_word(pending);
+        let deferred = REBUILDS_DEFERRED.load(Ordering::SeqCst);
+        assert_eq!(record_rebuilt(set_at), 0x12_3456);
+        assert_eq!(CALLED.load(Ordering::SeqCst), 0, "the title's rebuild is not called with the pool empty");
+        assert_eq!(REBUILDS_DEFERRED.load(Ordering::SeqCst), deferred + 1);
+        assert_eq!(unsafe { set.add(r.rebuild_at / 8).read_volatile() }, pending, "the rebuild stays asked for");
+
+        free_head(0x42);
+        assert_eq!(record_rebuilt(set_at), 7);
+        assert_eq!(CALLED.load(Ordering::SeqCst), 1, "with a record free the title rebuilds");
+
+        free_head(0x1_FFFF);
+        rebuild_word(0x99);
+        assert_eq!(record_rebuilt(set_at), 7);
+        assert_eq!(CALLED.load(Ordering::SeqCst), 2, "a set with nothing to rebuild goes to the title");
+        assert_eq!(record_rebuilt(0), 7);
+        assert_eq!(CALLED.load(Ordering::SeqCst), 3);
     }
 }

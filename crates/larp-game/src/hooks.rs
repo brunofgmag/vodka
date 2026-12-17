@@ -1144,6 +1144,8 @@ pub struct RecordPool {
     pub records_at: usize,
     pub stride_at: usize,
     pub record: usize,
+    pub free_at: usize,
+    pub free_end: u64,
 }
 
 /// TEMPORARY (phone audio): the title's speech functions, detoured in a
@@ -1990,6 +1992,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             records_at: 16,
             stride_at: 32,
             record: 48,
+            free_at: 0x18,
+            free_end: 0x1_FFFF,
         },
         draw_record_at: 0x60,
         draw_record: 92,
