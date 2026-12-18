@@ -154,7 +154,7 @@ fn full_read_repairs_an_incomplete_initial_texture_at_the_expected_base() {
         fresh(&mut r, (BASE.first, levels));
         // The first publication can lack a mip or a whole array slice.
         if r.changes[0].shape.as_ref().unwrap().layout().slices == 1 {
-            r.changes[0].done.remove(&(5, 0));
+            r.changes[0].done[0] &= !(1 << 5);
         }
         advance_with(&mut store, HANDLE, &mut r, |_, _, _, _, _, _| {});
         assert_eq!(r.shown.as_ref().unwrap().0, BASE.first);
