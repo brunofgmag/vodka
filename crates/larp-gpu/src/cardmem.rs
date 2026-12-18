@@ -1250,6 +1250,17 @@ mod tests {
     }
 
     #[test]
+    fn a_card_past_its_target_within_budget_keeps_the_middle_band_whole() {
+        let budget = 14_600 << 20;
+        let f = Figures { budget, system: budget, used: 0 };
+        for used in [f.target() + 1, budget] {
+            let floor = Figures { used, ..f }.pressure_floor();
+            assert_eq!(adaptive_drop(floor, 2), 0, "used {used}");
+            assert_eq!(adaptive_drop(floor, 1), 1, "used {used}");
+        }
+    }
+
+    #[test]
     fn sustained_card_overruns_raise_to_four_then_recover_through_the_margin() {
         // #1905: both the moving DXGI budget and a lower launch cap.
         for (budget, used) in [(6629_u64, 6813_u64), (5800, 6377)] {
