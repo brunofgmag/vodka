@@ -320,6 +320,7 @@ mod tests {
                     .args(["--exact", "mip_bias::tests::console_adjustment_combines_filtering_and_bias_once"])
                     .env(CHILD, "1")
                     .env("LARP_ANISOTROPY", "16")
+                    .env("LARP_SECONDARY_MIP_BIAS", "1")
                     .env(SWITCH, bias)
                     .output()
                     .unwrap();
