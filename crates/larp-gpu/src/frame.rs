@@ -125,6 +125,14 @@ impl FrameClock {
         self.timer = Some(Clock { start: Instant::now(), interval, first });
     }
 
+    fn apply_title_interval(&mut self, asked_us: u32, frame: u64) -> Duration {
+        let interval = self.effective_interval_us(asked_us, frame);
+        if self.timer.as_ref().is_none_or(|clock| clock.interval != interval) {
+            self.restart(interval);
+        }
+        interval
+    }
+
     fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
         if let Some((interval, until)) = self.live && frame <= until {
             return interval;
@@ -154,10 +162,7 @@ pub(crate) extern "system" fn set_interval(
     _flags: u32,
 ) -> HRESULT {
     let interval = {
-        let mut clock = clock();
-        let interval = clock.effective_interval_us(length, current());
-        clock.restart(interval);
-        interval
+        clock().apply_title_interval(length, current())
     };
     tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
     S_OK
@@ -411,6 +416,26 @@ mod tests {
             (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
         );
 
+    }
+
+    #[test]
+    fn repeated_title_requests_keep_the_effective_interval_anchored() {
+        let start = Instant::now() - Duration::from_secs(1);
+        let mut clock = FrameClock {
+            configured_fps: Some(40),
+            timer: Some(Clock { start, interval: Duration::from_millis(25), first: 12 }),
+            ..Default::default()
+        };
+        for asked in [16_667, 25_000] {
+            assert_eq!(clock.apply_title_interval(asked, 20), Duration::from_millis(25));
+            let timer = clock.timer.as_ref().unwrap();
+            assert_eq!(timer.start, start);
+            assert_eq!(timer.first, 12);
+        }
+        assert_eq!(clock.apply_title_interval(33_333, 21), Duration::from_micros(33_333));
+        let timer = clock.timer.as_ref().unwrap();
+        assert!(timer.start > start);
+        assert_eq!(timer.interval, Duration::from_micros(33_333));
     }
 
     #[test]
