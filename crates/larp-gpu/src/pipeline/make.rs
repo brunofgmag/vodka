@@ -395,7 +395,20 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Self::new_with_described(shaders, graphics, None)
+    }
+
+    /// Like [`Pending::new`], reusing a pre-formatted `GraphicsState::describe()`
+    /// string when replaying shared streams from `created-pipelines.bin`.
+    pub(crate) fn new_with_described(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        described: Option<&str>,
+    ) -> Pending {
+        let key = match described {
+            Some(state) => key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), state),
+            None => key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref()),
+        };
         let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let tier = if is_compute {
             TIER_NONE
@@ -800,6 +813,20 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
         key.update(hash.as_bytes());
     }
     key.update(graphics.map(GraphicsState::describe).unwrap_or_default().as_bytes());
+    key.finalize().to_hex()[..32].to_owned()
+}
+
+/// Same key as [`key_of`], using a precomputed `GraphicsState::describe()` string.
+pub(crate) fn key_of_described<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    described: &str,
+) -> String {
+    let mut key = blake3::Hasher::new();
+    for (stage, hash) in shaders {
+        key.update(stage.as_bytes());
+        key.update(hash.as_bytes());
+    }
+    key.update(described.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -1964,6 +1991,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
         let stored_shaders = containers.len();
         let mut target_sets = HashSet::new();
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
+        let track_targets = !lazy && !with_variant.is_empty();
         let resolved = list.into_iter().filter_map(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1972,29 +2000,32 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
                 .collect();
             let Some(shaders) = shaders else {
                 // Even an unavailable shader can identify targets for other records.
-                if !lazy && !with_variant.is_empty()
+                if track_targets
                     && with_variant.contains(&listed.key())
-                    && let Some(g) = listed.graphics()
+                    && let Some(ts) = listed.target_set()
                 {
-                    target_sets.insert(g.target_set());
+                    target_sets.insert(ts);
                 }
                 without_shader += 1;
                 return None;
             };
-            let p = Pending::new(shaders, listed.graphics());
+            let graphics = listed.graphics();
+            let described = listed.state_described();
+            let target_set = track_targets.then(|| listed.target_set()).flatten();
+            let p = Pending::new_with_described(shaders, graphics, described);
             if lazy && listed_quad_key(&listed.shaders, &p).as_ref() != p.key() {
                 // A shared container resolved with a different stage.
                 // Let live creation supply this record instead.
                 without_shader += 1;
                 return None;
             }
-            if !lazy && !with_variant.is_empty()
-                && let Some(g) = &p.graphics
+            if track_targets
+                && let Some(ts) = target_set.as_ref()
                 && with_variant.contains(listed_quad_key(&listed.shaders, &p).as_ref())
             {
-                target_sets.insert(g.target_set());
+                target_sets.insert(std::rc::Rc::clone(ts));
             }
-            Some(shared(p))
+            Some((shared(p), target_set))
         });
         let mut related_preloads = 0;
         let mut enqueue = |p: Arc<Pending>, variant: bool| {
@@ -2022,20 +2053,20 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
             }
         };
         if lazy {
-            for p in resolved {
+            for (p, _) in resolved {
                 let (_, variant) = drawn_history(p.key(), drawn_keys, with_variant);
                 enqueue(p, variant);
             }
         } else if with_variant.is_empty() {
-            resolved.for_each(|p| enqueue(p, false));
+            resolved.for_each(|(p, _)| enqueue(p, false));
         } else {
             // A late record can select an earlier pipeline. Consume the list
             // into shared handles, releasing its shader names as we go, then
             // queue bases and variants in the original order.
             let pending: Vec<_> = resolved.collect();
-            for p in pending {
+            for (p, target_set) in pending {
                 let variant = !target_sets.is_empty()
-                    && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+                    && target_set.as_ref().is_some_and(|ts| target_sets.contains(ts));
                 enqueue(p, variant);
             }
         }

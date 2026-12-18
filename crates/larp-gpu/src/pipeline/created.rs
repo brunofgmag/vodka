@@ -241,7 +241,11 @@ const IO_BUFFER: usize = 1024 * 1024;
 
 /// A missing file has no entries. Propagate other errors so a subsequent
 /// save retries the scan before truncating either file.
-fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> io::Result<(HashSet<String>, u64)> {
+fn index_file(
+    path: &Path,
+    tag: &[u8; 8],
+    key: impl FnMut(&[u8]) -> Option<String>,
+) -> io::Result<(HashSet<String>, u64)> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((HashSet::new(), 0)),
@@ -254,7 +258,7 @@ fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> i
 fn index_records(
     input: impl Read,
     tag: &[u8; 8],
-    key: fn(&[u8]) -> Option<String>,
+    mut key: impl FnMut(&[u8]) -> Option<String>,
 ) -> io::Result<(HashSet<String>, u64)> {
     let mut keys = HashSet::new();
     let whole = read_records(input, tag, |body| {
@@ -316,7 +320,8 @@ fn read_records(
 }
 
 fn load_disk(dir: &Path) -> io::Result<Disk> {
-    let (keys, whole) = index_file(&dir.join(FILE), TAG, indexed_key)?;
+    let mut streams = HashMap::new();
+    let (keys, whole) = index_file(&dir.join(FILE), TAG, |body| indexed_key_cached(body, &mut streams))?;
     let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
         Some(blake3::hash(body).to_hex()[..16].to_owned())
     })?;
@@ -828,6 +833,20 @@ pub(super) fn replay_record(record: &Record) -> Listed {
     listed(&record.body(), &mut HashMap::new()).unwrap()
 }
 
+#[cfg(test)]
+pub(super) fn listed_for_test(shaders: &[(&'static str, &str)], depth_format: Option<i32>) -> Listed {
+    let state = depth_format.map(|fmt| {
+        let mut bytes = 16u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&fmt.to_le_bytes());
+        Stream::new(&bytes)
+    });
+    Listed {
+        shaders: shaders.iter().map(|&(stage, hash)| (stage, hash.to_owned())).collect(),
+        state,
+    }
+}
+
 /// Adapted from @frizzynero's Whiskey v0.1.1. A previous draw predicts
 /// alternate state only for the *entire* ordered set of graphics stages.
 /// Collect families before selecting so a late draw can seed an earlier
@@ -854,15 +873,39 @@ pub(super) fn sibling_keys(list: &[Listed], drawn: &HashSet<String>, limit: usiz
 
 /// The reader shares byte-identical streams within one file. A pending
 /// pipeline keeps the decoded state alive. The index only needs a weak
-/// reference so a key lookup alone never pins a full description.
+/// reference so a key lookup alone never pins a full description, while
+/// caching the compact `(describe, target_set)` strings once per unique stream.
 struct Stream {
     bytes: Box<[u8]>,
     decoded: std::cell::RefCell<Weak<GraphicsState>>,
+    summary: std::cell::OnceCell<Option<(Box<str>, Rc<str>)>>,
 }
 
 impl Stream {
     fn new(bytes: &[u8]) -> Rc<Self> {
-        Rc::new(Self { bytes: Box::from(bytes), decoded: Default::default() })
+        Rc::new(Self {
+            bytes: Box::from(bytes),
+            decoded: Default::default(),
+            summary: std::cell::OnceCell::new(),
+        })
+    }
+
+    fn summary(&self) -> Option<(&str, &Rc<str>)> {
+        self.summary
+            .get_or_init(|| {
+                let decoded = self.decoded.borrow().upgrade();
+                let owned;
+                let state = match decoded.as_deref() {
+                    Some(state) => state,
+                    None => {
+                        owned = Self::decode(&self.bytes)?;
+                        &owned
+                    }
+                };
+                Some((Box::from(state.describe()), Rc::from(state.target_set())))
+            })
+            .as_ref()
+            .map(|(described, targets)| (described.as_ref(), targets))
     }
 
     fn decode(bytes: &[u8]) -> Option<GraphicsState> {
@@ -913,11 +956,25 @@ impl Listed {
         Some(state)
     }
 
+    /// The cached `GraphicsState::describe()` string of this record's shared stream.
+    pub(crate) fn state_described(&self) -> Option<&str> {
+        self.state.as_ref()?.summary().map(|(described, _)| described)
+    }
+
+    /// The cached `GraphicsState::target_set()` string of this record's shared stream.
+    pub(crate) fn target_set(&self) -> Option<Rc<str>> {
+        self.state.as_ref()?.summary().map(|(_, targets)| Rc::clone(targets))
+    }
+
+    /// Borrowed view of [`Self::target_set`] for lookups without cloning `Rc`.
+    pub(crate) fn target_set_str(&self) -> Option<&str> {
+        self.state.as_ref()?.summary().map(|(_, targets)| targets.as_ref())
+    }
+
     /// The key the title pipeline has across runs (`make::key_of`).
     pub(crate) fn key(&self) -> String {
-        // Decode by value so key-only scans leave no Arc allocations behind.
-        let graphics = self.state.as_ref().and_then(|stream| Stream::decode(&stream.bytes));
-        record_key(&self.shaders, graphics.as_ref())
+        let state = self.state_described().unwrap_or_default();
+        key_of_described(&self.shaders, state)
     }
 }
 
@@ -988,11 +1045,35 @@ fn header(body: &[u8]) -> Option<(Shaders, Option<&[u8]>)> {
     Some((shaders, (at.u8()? != 0).then_some(at.0)))
 }
 
+fn key_of_described(shaders: &[(&str, String)], state: &str) -> String {
+    super::make::key_of_described(shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), state)
+}
+
+#[cfg(test)]
 fn record_key(shaders: &[(&str, String)], graphics: Option<&GraphicsState>) -> String {
     super::make::key_of(shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics)
 }
 
-/// The save index reuses the record buffer. Decode directly from that borrow.
+/// The save index reuses the record buffer and caches `GraphicsState::describe()`
+/// per unique serialized stream so tens of thousands of pipelines sharing a
+/// graphics state decode each state once.
+fn indexed_key_cached(body: &[u8], cache: &mut HashMap<Box<[u8]>, Box<str>>) -> Option<String> {
+    let (shaders, bytes) = header(body)?;
+    let state = match bytes {
+        Some(bytes) => {
+            if !cache.contains_key(bytes) {
+                let described = Box::from(Stream::decode(bytes)?.describe());
+                cache.insert(Box::from(bytes), described);
+            }
+            cache[bytes].as_ref()
+        }
+        None => "",
+    };
+    Some(key_of_described(&shaders, state))
+}
+
+#[cfg(test)]
+/// Reference uncached decoder kept for parity tests.
 fn indexed_key(body: &[u8]) -> Option<String> {
     let (shaders, bytes) = header(body)?;
     let graphics = match bytes {
@@ -1181,6 +1262,64 @@ mod stream_tests {
             let (keys, saved) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
             assert_eq!(saved, whole);
             assert_eq!(keys, HashSet::from([records[0].key()]));
+            let mut cache = HashMap::new();
+            let (cached_keys, cached_saved) =
+                index_records(file.as_slice(), TAG, |body| indexed_key_cached(body, &mut cache)).unwrap();
+            assert_eq!((cached_keys, cached_saved), (keys, saved));
+        }
+    }
+
+    #[test]
+    fn cached_summary_matches_uncached_keys_and_save_index_without_pinning_state() {
+        let mut file = TAG.to_vec();
+        let mut shared = subobject(9, &42u32.to_le_bytes());
+        shared.extend(subobject(16, &45i32.to_le_bytes()));
+        let mut other = subobject(9, &99u32.to_le_bytes());
+        other.extend(subobject(16, &40i32.to_le_bytes()));
+        push(&mut file, 1, Some(&shared));
+        push(&mut file, 2, Some(&shared));
+        push(&mut file, 3, Some(&other));
+        push(&mut file, 4, Some(&[]));
+        push(&mut file, 5, None);
+
+        let (records, whole) = parse(&file);
+        assert_eq!(whole, file.len() as u64);
+        assert_eq!(records.len(), 5);
+
+        let (uncached_keys, uncached_whole) = index_records(file.as_slice(), TAG, indexed_key).unwrap();
+        let mut cache = HashMap::new();
+        let (cached_keys, cached_whole) =
+            index_records(file.as_slice(), TAG, |body| indexed_key_cached(body, &mut cache)).unwrap();
+        assert_eq!((cached_keys, cached_whole), (uncached_keys.clone(), uncached_whole));
+        assert_eq!(cache.len(), 3, "only the three distinct serialized streams should decode");
+
+        // Accessing key(), state_described(), and target_set() shares summaries and never pins GraphicsState.
+        let t0 = records[0].target_set().unwrap();
+        let t1 = records[1].target_set().unwrap();
+        assert!(Rc::ptr_eq(&t0, &t1));
+        assert_eq!(records[0].target_set_str(), Some(t0.as_ref()));
+        assert_ne!(t0.as_ref(), records[2].target_set_str().unwrap());
+        assert!(records[4].state_described().is_none());
+        assert!(records[4].target_set().is_none());
+
+        for record in &records {
+            let key = record.key();
+            assert!(uncached_keys.contains(&key));
+            if let Some(stream) = record.state.as_ref() {
+                assert!(stream.decoded.borrow().ptr_eq(&Weak::new()));
+            }
+        }
+        for record in &records {
+            let key = record.key();
+            let graphics = record.graphics();
+            let expected_key = record_key(&record.shaders, graphics.as_deref());
+            assert_eq!(key, expected_key);
+            assert_eq!(record.state_described(), graphics.as_deref().map(GraphicsState::describe));
+            assert_eq!(record.target_set_str().map(str::to_owned), graphics.as_deref().map(GraphicsState::target_set));
+            drop(graphics);
+            if let Some(stream) = record.state.as_ref() {
+                assert!(stream.decoded.borrow().upgrade().is_none());
+            }
         }
     }
 }

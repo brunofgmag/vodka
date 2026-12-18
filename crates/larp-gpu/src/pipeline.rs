@@ -1498,33 +1498,118 @@ fn offline_limit_only_reports_reduced_parallelism() {
 /// preparation. No history is normal on the first run. Shader translation
 /// and the actual in-game pipeline cache are independent of this hint.
 pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
-    let drawn = created::drawn();
-    if drawn.is_empty() {
+    prepare_history(true).0
+}
+
+/// Offline shader preparation hints from earlier runs, scanned in one pass:
+/// - `0`: graphics shader hashes from uncovered previously drawn pipelines
+///   (when `include_drawn` is true, for `Balanced` pipeline checks).
+/// - `1`: pixel shader hashes whose pipelines draw to a render-target set
+///   recorded in `quad-pipelines.txt`, so offline preparation warms their
+///   `shader-quad-mask.dxil` cache entries ahead of `Play`.
+pub fn prepare_history(
+    include_drawn: bool,
+) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    let drawn = if include_drawn { created::drawn() } else { Default::default() };
+    let quads = created::quads();
+    if drawn.is_empty() && quads.is_empty() {
         return Default::default();
     }
     // Hardware driver blobs cannot cover WARP validation. Retain the
     // draw list without probing a hardware adapter for a manifest.
     let hardware = !crate::shader_cache::offline_warp();
-    if hardware {
+    if hardware && !drawn.is_empty() {
         manifest::load();
     }
-    // Take the union of shaders from *uncovered* draws. A shared shader is
-    // still useful if even one of its previously used pipelines is missing.
-    let mut needed = std::collections::HashSet::new();
-    for item in created::list() {
+    let use_manifest = hardware && manifest::mode() == manifest::Mode::On;
+    prepare_history_from(
+        &created::list(),
+        &drawn,
+        &quads,
+        |key| use_manifest && manifest::expected(key).is_some_and(|name| blobs::valid_payload(&name)),
+    )
+}
+
+fn prepare_history_from(
+    list: &[created::Listed],
+    drawn: &std::collections::HashSet<String>,
+    quads: &std::collections::HashSet<String>,
+    mut blob_covered: impl FnMut(&str) -> bool,
+) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+    // Take the union of shaders from *uncovered* draws, and collect the
+    // target sets of pipelines that requested quad-mask variants (`make::listed`).
+    let mut drawn_needed = std::collections::HashSet::new();
+    let mut quad_target_sets = std::collections::HashSet::new();
+    for item in list {
         let key = item.key();
-        if !drawn.contains(&key) {
-            continue;
+        if !drawn.is_empty() && drawn.contains(&key) && !blob_covered(&key) {
+            drawn_needed.extend(item.shaders.iter().map(|(_, hash)| hash.clone()));
         }
-        if hardware && manifest::mode() == manifest::Mode::On
-            && let Some(name) = manifest::expected(&key)
-            && blobs::valid_payload(&name)
+        if !quads.is_empty()
+            && quads.contains(&key)
+            && let Some(target_set) = item.target_set()
         {
-            continue;
+            quad_target_sets.insert(target_set);
         }
-        needed.extend(item.shaders.into_iter().map(|(_, hash)| hash));
     }
-    needed
+    let mut quad_needed = std::collections::HashSet::new();
+    if !quad_target_sets.is_empty() {
+        for item in list {
+            if item.target_set_str().is_some_and(|ts| quad_target_sets.contains(ts)) {
+                for (stage, hash) in &item.shaders {
+                    if *stage == "pixel" {
+                        quad_needed.insert(hash.clone());
+                    }
+                }
+            }
+        }
+    }
+    (drawn_needed, quad_needed)
+}
+
+#[test]
+fn prepare_history_collects_uncovered_drawn_and_quad_target_set_pixels() {
+    use std::collections::HashSet;
+    let a = created::listed_for_test(&[("vertex", "0000000000000001"), ("pixel", "0000000000000002")], Some(45));
+    let b = created::listed_for_test(&[("vertex", "0000000000000003"), ("pixel", "0000000000000004")], Some(45));
+    let c = created::listed_for_test(&[("vertex", "0000000000000005"), ("pixel", "0000000000000006")], Some(45));
+    let d = created::listed_for_test(&[("vertex", "0000000000000007"), ("pixel", "0000000000000008")], Some(40));
+    let e = created::listed_for_test(&[("compute", "0000000000000009")], None);
+    let key_a = a.key();
+    let key_c = c.key();
+    let list = [a, b, c, d, e];
+    let drawn = HashSet::from([key_a.clone(), key_c.clone()]);
+    let quads = HashSet::from([key_a]);
+
+    let (drawn_needed, quad_needed) = prepare_history_from(&list, &drawn, &quads, |k| k == key_c);
+    assert_eq!(
+        drawn_needed,
+        HashSet::from(["0000000000000001".to_owned(), "0000000000000002".to_owned()])
+    );
+    assert_eq!(
+        quad_needed,
+        HashSet::from([
+            "0000000000000002".to_owned(),
+            "0000000000000004".to_owned(),
+            "0000000000000006".to_owned(),
+        ])
+    );
+
+    let (empty_drawn, full_quad) = prepare_history_from(&list, &HashSet::new(), &quads, |_| false);
+    assert!(empty_drawn.is_empty());
+    assert_eq!(full_quad, quad_needed);
+}
+
+/// Warms a pixel shader's quad-mask translation (`shader-quad-mask.dxil`)
+/// through the disk shader cache using the exact same key as `larp run`.
+/// Replaced pixel shaders have no quad-mask variant (`Shader::quad_translated`)
+/// and return `Ok(false)`.
+pub fn warm_quad_container(container: &[u8]) -> Result<bool, String> {
+    let hex = blake3::hash(container).to_hex();
+    if crate::shader_cache::replacement_abi(container, &hex[..16], Some("pixel")) {
+        return Ok(false);
+    }
+    crate::shader_cache::host_shader_quad_masked(container).map(|_| true)
 }
 
 /// Whether to omit the glass prepass for this program hash (16 hex digits)
