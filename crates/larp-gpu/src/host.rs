@@ -879,6 +879,67 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
     ok.then_some(m.ullAvailPageFile)
 }
 
+/// PagingFiles is configuration. Only trust a managed entry that also
+/// names a live pagefile, resolving the default ?:\pagefile.sys there.
+fn managed_pagefile_drive(configured: &str, existing: &str) -> Option<u8> {
+    let configured = configured.trim_end_matches('\0');
+    existing.split('\0').find_map(|entry| {
+        let path = entry.trim().trim_start_matches(r"\??\");
+        let (&drive, rest) = path.as_bytes().split_first()?;
+        if !drive.is_ascii_alphabetic() || !rest.eq_ignore_ascii_case(br":\pagefile.sys") {
+            return None;
+        }
+        let managed = configured.split('\0').any(|entry| {
+            let mut fields = entry.trim().trim_start_matches(r"\??\").split_ascii_whitespace();
+            let name = fields.next().unwrap_or_default();
+            // A wildcard mixed with custom sizes cannot identify which drive can grow.
+            let auto = name.eq_ignore_ascii_case(r"?:\pagefile.sys") && !configured.contains('\0');
+            let sizes = (fields.next(), fields.next(), fields.next());
+            (auto || name.eq_ignore_ascii_case(path))
+                && matches!(sizes, (None, None, None) | (Some("0"), Some("0"), None))
+        });
+        managed.then_some(drive)
+    })
+}
+
+/// Free bytes and volume size on the managed pagefile's drive. Cache
+/// only the policy, so filling the drive during play can still warn.
+pub(crate) fn managed_pagefile_disk() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(root: *const u16, free: *mut u64, total: *mut u64, unused: *mut u64) -> i32;
+    }
+
+    fn read(name: PCWSTR) -> Option<String> {
+        let key = w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
+        let mut data = [0u16; 1024];
+        let mut bytes = size_of_val(&data) as u32;
+        // SAFETY: terminated strings and a writable buffer of the given byte length.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE, key.0, name.0, RRF_RT_REG_MULTI_SZ,
+                std::ptr::null_mut(), data.as_mut_ptr().cast(), &mut bytes,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        String::from_utf16(&data[..bytes as usize / 2]).ok()
+    }
+
+    static DRIVE: OnceLock<Option<u8>> = OnceLock::new();
+    let drive = (*DRIVE.get_or_init(|| {
+        managed_pagefile_drive(&read(w!("PagingFiles"))?, &read(w!("ExistingPageFiles"))?)
+    }))?;
+    let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: terminated drive root and two writable byte counts.
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+    (ok != 0).then_some((free, total))
+}
+
 /// Optional card mirrors only. Adapted from dazacode's VODKA #919
 /// (LarpCity #1162, Kelvaroq 0091/0099). Opt in with a positive MiB
 /// count. A system-only mirror can itself need a CPU snapshot on writes.
@@ -923,6 +984,22 @@ pub(crate) fn shadow_ram_ok() -> bool {
 #[cfg(test)]
 mod host_ram_tests {
     use super::*;
+
+    #[test]
+    fn advisor_only_trusts_a_live_managed_pagefile() {
+        let existing = "\\??\\C:\\pagefile.sys\0\\??\\G:\\pagefile.sys\0\0";
+        assert_eq!(managed_pagefile_drive("?:\\pagefile.sys\0\0", existing), Some(b'C'));
+        assert_eq!(managed_pagefile_drive(r"?:\pagefile.sys", r"\??\G:\pagefile.sys"), Some(b'G'));
+        let mixed = "C:\\pagefile.sys 2048 2048\0g:\\PAGEFILE.SYS  0  0\0\0";
+        assert_eq!(managed_pagefile_drive(mixed, existing), Some(b'G'));
+        for config in [
+            "", "bad", r"C:\pagefile.sys 2048 2048", r"C:\pagefile.sys 16 4096", r"D:\pagefile.sys 0 0",
+            "C:\\pagefile.sys 2048 2048\0?:\\pagefile.sys\0\0",
+        ] {
+            assert_eq!(managed_pagefile_drive(config, existing), None, "{config}");
+        }
+        assert_eq!(managed_pagefile_drive(r"?:\pagefile.sys", ""), None);
+    }
 
     #[test]
     fn floor_is_opt_in_and_bounded() {

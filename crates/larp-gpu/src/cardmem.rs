@@ -258,7 +258,7 @@ pub fn ask_texture_drop(levels: u32) {
 
 /// The most levels [`ask_texture_drop`] takes: the bands are four, and the
 /// coarsest stays.
-const MOST_TEXTURE_DROP: u32 = 2;
+pub(crate) const MOST_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
 /// chooses.

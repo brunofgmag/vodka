@@ -42,6 +42,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+
 use super::{Band, Panel, Row, Span, Tone};
 use crate::console::Console;
 
@@ -71,6 +73,8 @@ const VRAM_NEAR_SHARE: f64 = 0.98;
 const VRAM_PRESSURE_SHARE: f64 = 0.95;
 /// RAM and pagefile left (commit headroom) under which memory is low.
 const LOW_COMMIT: u64 = 2 << 30;
+/// Even with room to grow, a critically small margin cannot absorb a burst.
+const CRITICAL_COMMIT: u64 = 256 << 20;
 /// The shared GPU memory in use, as a share of its budget, that is full.
 const SHARED_FULL_SHARE: f64 = 0.90;
 /// Pipelines queued that are the limiter while the frame rate suffers.
@@ -202,8 +206,10 @@ pub struct AdvisorSample {
     pub shared: Option<Usage>,
     /// `crate::cardmem::pressure_level`.
     pub pressure_level: u32,
-    /// What the system could still commit (RAM + pagefile), bytes.
+    /// What this process could still commit at the current limit, bytes.
     pub commit_left: Option<u64>,
+    /// System-managed pagefile with room to grow and ample physical RAM.
+    pub commit_can_grow: bool,
     /// Pipelines being made and queued.
     pub compiling: u64,
     /// The startup hold is on (its own progress bar shows).
@@ -213,6 +219,9 @@ pub struct AdvisorSample {
     pub neural_rendering: bool,
     pub ray_reconstruction: bool,
     pub frame_generation: bool,
+    pub frame_warp: bool,
+    /// Levels below full detail requested by the player, not streaming pressure.
+    pub texture_drop: u32,
 }
 
 /// Whether the frame rate suffers: under 90% of the cap, or without one
@@ -242,7 +251,39 @@ fn vram_full(s: &AdvisorSample) -> bool {
 }
 
 fn low_commit(s: &AdvisorSample) -> Option<u64> {
-    s.commit_left.filter(|&left| left < LOW_COMMIT)
+    s.commit_left.filter(|&left| left < LOW_COMMIT && (!s.commit_can_grow || left < CRITICAL_COMMIT))
+}
+
+/// The current commit limit is soft only if Windows can extend the
+/// pagefile. Free RAM alone cannot rescue a fixed or disabled pagefile.
+fn managed_growth(m: &PERFORMANCE_INFORMATION, (free, volume): (u64, u64)) -> bool {
+    let bytes = |pages: usize| (pages as u64).saturating_mul(m.PageSize as u64);
+    let ram = bytes(m.PhysicalTotal);
+    let allocated = bytes(m.CommitLimit).saturating_sub(ram);
+    // Windows normally caps a managed file at 3x RAM or 1/8 of its
+    // volume. Count all pagefiles against that cap to err on the safe side.
+    let maximum = ram.saturating_mul(3).min(volume / 8);
+    // A low ullAvailPageFile with ample system commit can be a process limit.
+    let system_left = bytes(m.CommitLimit.saturating_sub(m.CommitTotal));
+    (CRITICAL_COMMIT..LOW_COMMIT).contains(&system_left)
+        && bytes(m.PhysicalAvailable) >= 4 << 30
+        && allocated > 0
+        && maximum.saturating_sub(allocated) >= LOW_COMMIT
+        && free >= 20 << 30 // Same margin as the launcher's PC Setup.
+}
+
+/// Extra queries only on the advisor worker, only in the warning range.
+fn commit_can_grow(left: u64) -> bool {
+    if !(CRITICAL_COMMIT..LOW_COMMIT).contains(&left) {
+        return false;
+    }
+    let Some(disk) = crate::host::managed_pagefile_disk() else {
+        return false;
+    };
+    let mut info = PERFORMANCE_INFORMATION::default();
+    // SAFETY: a writable structure of the declared size.
+    let ok = unsafe { K32GetPerformanceInfo(&mut info, size_of::<PERFORMANCE_INFORMATION>() as u32) };
+    ok != 0 && managed_growth(&info, disk)
 }
 
 fn shared_full(s: &AdvisorSample) -> Option<Usage> {
@@ -271,15 +312,47 @@ pub enum VramFix {
     NeuralRendering,
     RayReconstruction,
     TextureDetail,
+    NeuralRenderingOrResolution,
+    RayReconstructionOrResolution,
+    FrameGeneration,
+    FrameWarp,
+    FrameGenerationOrWarp,
+    Resolution,
 }
 
 fn vram_fix(s: &AdvisorSample) -> VramFix {
-    if s.neural_rendering {
-        VramFix::NeuralRendering
-    } else if s.ray_reconstruction {
-        VramFix::RayReconstruction
-    } else {
-        VramFix::TextureDetail
+    // Keep the larger savings first. Once textures are at minimum, offer
+    // the active frame features and a way to keep frame generation on.
+    let textures = s.texture_drop < crate::cardmem::MOST_TEXTURE_DROP;
+    match (s.neural_rendering, s.ray_reconstruction, textures) {
+        (true, _, true) => VramFix::NeuralRendering,
+        (true, _, false) => VramFix::NeuralRenderingOrResolution,
+        (_, true, true) => VramFix::RayReconstruction,
+        (_, true, false) => VramFix::RayReconstructionOrResolution,
+        (_, _, true) => VramFix::TextureDetail,
+        (_, _, false) => match (s.frame_generation, s.frame_warp) {
+            (true, true) => VramFix::FrameGenerationOrWarp,
+            (true, false) => VramFix::FrameGeneration,
+            (false, true) => VramFix::FrameWarp,
+            (false, false) => VramFix::Resolution,
+        },
+    }
+}
+
+impl VramFix {
+    /// Shared by the F9 tip and the F10 summary.
+    fn tip(self) -> &'static str {
+        match self {
+            Self::NeuralRendering => "NR off or lower Texture detail",
+            Self::RayReconstruction => "RR off or lower Texture detail",
+            Self::TextureDetail => "lower Texture detail or DLSS",
+            Self::NeuralRenderingOrResolution => "turn off Neural Rendering",
+            Self::RayReconstructionOrResolution => "turn off Ray Reconstruction",
+            Self::FrameGeneration => "Frame Gen off or lower DLSS",
+            Self::FrameWarp => "turn off Frame Warp",
+            Self::FrameGenerationOrWarp => "Frame Gen or Frame Warp off",
+            Self::Resolution => "lower DLSS mode or resolution",
+        }
     }
 }
 
@@ -525,11 +598,7 @@ impl Diagnosis {
         match *self {
             Diagnosis::Measuring => "measuring...".into(),
             Diagnosis::VramFull { usage, fix } => {
-                let fix = match fix {
-                    VramFix::NeuralRendering => "turn off NR or Texture detail",
-                    VramFix::RayReconstruction => "lower Texture detail or RR",
-                    VramFix::TextureDetail => "lower Texture detail or DLSS",
-                };
+                let fix = fix.tip();
                 match usage {
                     Some(u) => format!("VRAM FULL ({:.1}/{:.1} GB) - {fix}", gb(u.used), gb(u.budget)),
                     None => format!("VRAM FULL - {fix}"),
@@ -586,11 +655,7 @@ impl Diagnosis {
     pub fn tip(&self) -> Option<&'static str> {
         Some(match *self {
             Diagnosis::Measuring => return None,
-            Diagnosis::VramFull { fix, .. } => match fix {
-                VramFix::NeuralRendering => "off NR or lower Texture detail",
-                VramFix::RayReconstruction => "lower Texture detail or off RR",
-                VramFix::TextureDetail => "lower Texture detail or DLSS",
-            },
+            Diagnosis::VramFull { fix, .. } => fix.tip(),
             Diagnosis::LowMemory { .. } => "close background apps",
             Diagnosis::CompilingShaders { .. } => "clears by itself",
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => "no higher cap in F10",
@@ -651,14 +716,19 @@ pub enum Cause {
 
 /// Which alerts' problems `s` has, by [`AlertKind`], and their figures.
 /// Pipeline preparation under the startup hold has its own progress bar.
+/// Its temporary memory pressure must not count towards an in-world alert's
+/// sustain time.
 pub fn conditions(s: &AdvisorSample) -> [Option<Cause>; KINDS.len()] {
+    if s.startup {
+        return [None; KINDS.len()];
+    }
     let vram = vram_full(s).then_some(Cause::Vram { usage: s.vram, fix: vram_fix(s) });
     // Each cause sustains and recovers independently. A single shared-memory
     // spike must not replace a recovering commit warning or inherit its timer.
     let memory = low_commit(s).map(|left| Cause::LowCommit { left });
     let shared = shared_full(s).map(|usage| Cause::SharedFull { usage });
     let heavy = s.compiling >= FLOOD_COMPILE || (s.compiling >= HEAVY_COMPILE && impaired(s));
-    let shaders = (!s.startup && heavy).then_some(Cause::Shaders { left: s.compiling });
+    let shaders = heavy.then_some(Cause::Shaders { left: s.compiling });
     [vram, memory, shared, shaders]
 }
 
@@ -826,6 +896,22 @@ pub fn alert_lines(cause: Cause) -> [String; 3] {
                 VramFix::TextureDetail => {
                     "Fix: Press F10 -> lower Texture detail, lower DLSS mode, or lower resolution"
                 }
+                VramFix::NeuralRenderingOrResolution => {
+                    "Fix: Press F10 -> turn off Neural Rendering or lower resolution"
+                }
+                VramFix::RayReconstructionOrResolution => {
+                    "Fix: Press F10 -> turn off Ray Reconstruction or lower resolution"
+                }
+                VramFix::FrameGeneration => {
+                    "Fix: Press F10 -> turn off Frame Gen, lower DLSS mode, or lower resolution"
+                }
+                VramFix::FrameWarp => {
+                    "Fix: Press F10 -> turn off Reflex 2 Frame Warp or lower resolution"
+                }
+                VramFix::FrameGenerationOrWarp => {
+                    "Fix: Press F10 -> turn off Frame Gen or Reflex 2 Frame Warp, or lower resolution"
+                }
+                VramFix::Resolution => "Fix: Press F10 -> lower DLSS mode or resolution",
             },
         ),
         Cause::LowCommit { left } => {
@@ -1057,19 +1143,23 @@ fn gather(fps: Option<f32>) -> AdvisorSample {
         (usage(crate::cardmem::effective_budget(local[0]), local[1]), usage(shared[0], shared[1]))
     });
     let [_, _, _, waiting] = crate::pipeline::host_counts();
+    let commit_left = crate::host::available_commit_headroom();
     AdvisorSample {
         fps,
         gpu_busy: super::perf::gpu_busy(),
         vram,
         shared,
         pressure_level: crate::cardmem::pressure_level(),
-        commit_left: crate::host::available_commit_headroom(),
+        commit_left,
+        commit_can_grow: commit_left.is_some_and(commit_can_grow),
         compiling: waiting,
         startup: crate::pipeline::startup_active(),
         cap: Some(FRAME_CAP.load(Ordering::Relaxed)).filter(|&c| c > 0),
         neural_rendering: crate::dlss::nr::asked(),
         ray_reconstruction: crate::rr::ready() && crate::rr::switching(false),
         frame_generation: crate::dlssfg::generated_each() > 0 || crate::xefg::status().is_some(),
+        frame_warp: crate::framewarp::active(),
+        texture_drop: crate::cardmem::texture_drop(),
     }
 }
 
@@ -1206,12 +1296,15 @@ mod tests {
             shared: usage(GB / 2, 16 * GB),
             pressure_level: 0,
             commit_left: Some(20 * GB),
+            commit_can_grow: false,
             compiling: 0,
             startup: false,
             cap: None,
             neural_rendering: false,
             ray_reconstruction: false,
             frame_generation: true,
+            frame_warp: false,
+            texture_drop: 0,
         }
     }
 
@@ -1311,6 +1404,69 @@ mod tests {
         // GPU-bound from 85% busy.
         assert!(matches!(diagnose(&AdvisorSample { gpu_busy: Some(85.0), ..s }), Diagnosis::GpuBound { .. }));
         assert!(matches!(diagnose(&AdvisorSample { gpu_busy: Some(84.9), ..s }), Diagnosis::CpuBound { .. }));
+    }
+
+    #[test]
+    fn startup_pressure_does_not_count_toward_in_world_alerts() {
+        let startup = AdvisorSample {
+            startup: true,
+            pressure_level: 2,
+            commit_left: Some(GB),
+            shared: usage(15 * GB, 16 * GB),
+            compiling: 500,
+            ..healthy()
+        };
+        assert_eq!(on(&startup), [false; KINDS.len()]);
+        let mut alerts = Alerts::new();
+        let t = Instant::now();
+        for n in 0..20 {
+            alerts.step_sample(t + TICK * n, &startup, Mode::Auto);
+            assert_eq!(alerts.shown, None);
+        }
+        let world = AdvisorSample { startup: false, compiling: 0, ..startup };
+        let start = t + TICK * 20;
+        for elapsed in [Duration::ZERO, SUSTAIN - TICK, SUSTAIN] {
+            alerts.step_sample(start + elapsed, &world, Mode::Auto);
+            for track in &alerts.tracks[..3] {
+                assert_eq!(track.active, elapsed == SUSTAIN);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_managed_pagefile_with_room_to_grow_suppresses_low_commit() {
+        // 32 GiB RAM, 20 GiB available, 2 GiB pagefile, 250 GiB free on its drive.
+        let pages = (GB / 4096) as usize;
+        let m = PERFORMANCE_INFORMATION {
+            PageSize: 4096,
+            PhysicalTotal: 32 * pages,
+            PhysicalAvailable: 20 * pages,
+            CommitLimit: 34 * pages,
+            CommitTotal: 33 * pages,
+            ..Default::default()
+        };
+        let disk = (250 * GB, 512 * GB);
+        assert!(managed_growth(&m, disk));
+        for left in [GB / 2, GB, 3 * GB / 2] {
+            let fixed = AdvisorSample { commit_left: Some(left), ..healthy() };
+            let managed = AdvisorSample { commit_can_grow: managed_growth(&m, disk), ..fixed };
+            assert_eq!(diagnose(&fixed), Diagnosis::LowMemory { left, shared: false });
+            assert_eq!(on(&fixed), [false, true, false, false]);
+            assert_eq!(diagnose(&managed), diagnose(&healthy()));
+            assert_eq!(on(&managed), [false; KINDS.len()]);
+            let shared = AdvisorSample { shared: usage(15 * GB, 16 * GB), ..managed };
+            assert_eq!(on(&shared), [false, false, true, false]);
+        }
+        let critical = AdvisorSample { commit_left: Some(CRITICAL_COMMIT - 1), commit_can_grow: true, ..healthy() };
+        assert_eq!(low_commit(&critical), critical.commit_left);
+        assert!(!managed_growth(&m, (20 * GB - 1, disk.1)));
+        assert!(!managed_growth(&m, (24 * GB, 24 * GB)));
+        assert!(!managed_growth(&PERFORMANCE_INFORMATION { PhysicalAvailable: 4 * pages - 1, ..m }, disk));
+        // A process-only limit or a managed pagefile already at its maximum.
+        assert!(!managed_growth(&PERFORMANCE_INFORMATION { CommitTotal: 30 * pages, ..m }, disk));
+        assert!(!managed_growth(&PERFORMANCE_INFORMATION { CommitTotal: 34 * pages, ..m }, disk));
+        let max = PERFORMANCE_INFORMATION { CommitLimit: 128 * pages, CommitTotal: 127 * pages, ..m };
+        assert!(!managed_growth(&max, (250 * GB, 1024 * GB)));
     }
 
     #[test]
@@ -1664,16 +1820,33 @@ mod tests {
     }
 
     #[test]
-    fn vram_advice_names_only_enabled_features_and_always_offers_texture_detail() {
+    fn vram_advice_names_only_enabled_features_and_available_settings() {
         let max = 99_999 * GB / 10;
-        for (neural_rendering, ray_reconstruction, fix) in [
-            (false, false, VramFix::TextureDetail),
-            (false, true, VramFix::RayReconstruction),
-            (true, false, VramFix::NeuralRendering),
-            (true, true, VramFix::NeuralRendering),
+        for (texture_drop, neural_rendering, ray_reconstruction, frame_generation, frame_warp, fix) in [
+            (0, false, false, true, false, VramFix::TextureDetail),
+            (1, false, false, true, true, VramFix::TextureDetail),
+            (1, false, true, true, false, VramFix::RayReconstruction),
+            (0, true, false, true, false, VramFix::NeuralRendering),
+            (1, true, true, true, true, VramFix::NeuralRendering),
+            (2, true, true, true, true, VramFix::NeuralRenderingOrResolution),
+            (2, false, true, true, true, VramFix::RayReconstructionOrResolution),
+            (2, false, false, true, false, VramFix::FrameGeneration),
+            (2, false, false, false, true, VramFix::FrameWarp),
+            (2, false, false, true, true, VramFix::FrameGenerationOrWarp),
+            (2, false, false, false, false, VramFix::Resolution),
+            (3, false, false, false, false, VramFix::Resolution),
         ] {
             for vram in [usage(max, max), None] {
-                let s = AdvisorSample { vram, pressure_level: 2, neural_rendering, ray_reconstruction, ..healthy() };
+                let s = AdvisorSample {
+                    vram,
+                    pressure_level: 2,
+                    texture_drop,
+                    neural_rendering,
+                    ray_reconstruction,
+                    frame_generation,
+                    frame_warp,
+                    ..healthy()
+                };
                 let d = diagnose(&s);
                 assert_eq!(d, Diagnosis::VramFull { usage: vram, fix });
                 let cause = conditions(&s)[AlertKind::Vram as usize].unwrap();
@@ -1684,10 +1857,18 @@ mod tests {
                 }
                 let summary = d.summary();
                 let tip = d.tip().unwrap();
+                assert!(d.short().len() <= 21 && d.short().is_ascii());
                 assert!(summary.chars().count() <= SUMMARY_MOST, "{summary}");
                 assert!(tip.chars().count() <= 30, "{tip}");
                 for text in [lines[1].as_str(), &summary, tip] {
-                    assert!(text.contains("Texture detail"), "{text}");
+                    assert!(text.is_ascii(), "{text}");
+                    assert_eq!(text.contains("Texture detail"), texture_drop < 2, "{text}");
+                    let frames = texture_drop >= 2 && !neural_rendering && !ray_reconstruction;
+                    assert_eq!(text.contains("Frame Gen"), frames && frame_generation, "{text}");
+                    assert_eq!(text.contains("Frame Warp"), frames && frame_warp, "{text}");
+                    if fix == VramFix::Resolution {
+                        assert!(text.contains("resolution"), "{text}");
+                    }
                     assert_eq!(text.contains("Neural Rendering") || text.contains("NR"), neural_rendering, "{text}");
                     assert_eq!(
                         text.contains("Ray Reconstruction") || text.contains("RR"),
@@ -1696,6 +1877,27 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn vram_recovery_updates_the_fix_when_textures_and_frame_features_change() {
+        let full = AdvisorSample {
+            vram: usage(65 * GB / 10, 68 * GB / 10),
+            pressure_level: 1,
+            fps: Some(30.0),
+            ..capped()
+        };
+        let mut alerts = Alerts::new();
+        let t = Instant::now();
+        alerts.step_sample(t, &full, Mode::Auto);
+        alerts.step_sample(t + SUSTAIN, &full, Mode::Auto);
+        assert_eq!(alerts.shown, Some(AlertKind::Vram));
+        let min = AdvisorSample { texture_drop: 2, ..healthy() };
+        let off = AdvisorSample { frame_generation: false, ..min };
+        for (n, sample, fix) in [(1, min, VramFix::FrameGeneration), (2, off, VramFix::Resolution)] {
+            alerts.step_sample(t + SUSTAIN + TICK * n, &sample, Mode::Auto);
+            assert_eq!(alerts.tracks[AlertKind::Vram as usize].cause, Some(Cause::Vram { usage: full.vram, fix }));
         }
     }
 
