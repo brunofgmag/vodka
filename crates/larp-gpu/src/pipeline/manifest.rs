@@ -121,6 +121,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HITCH_MS",
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
+    "LARP_RR_PRESET",
+    "LARP_RR_CAMERA",
+    "LARP_RR_TRANSLATION",
+    "LARP_RR_HIT",
+    "LARP_RR_LOBE",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
@@ -1116,6 +1121,7 @@ mod tests {
             "LARP_DS_BT_HAPTICS", "LARP_DS_BT_MIN_RATE", "LARP_DS_BT_GAIN_DB", "LARP_DS_BT_SHORT", "LARP_TREE_FIX", "LARP_TITLE_DENOISERS",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
+            "LARP_RR_PRESET", "LARP_RR_CAMERA", "LARP_RR_TRANSLATION", "LARP_RR_HIT", "LARP_RR_LOBE",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
