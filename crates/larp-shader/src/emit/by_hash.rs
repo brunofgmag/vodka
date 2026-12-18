@@ -1080,6 +1080,8 @@ impl Feed {
 }
 
 #[cfg(test)]
+mod haze_tests;
+#[cfg(test)]
 mod reflection_tests;
 
 #[cfg(test)]

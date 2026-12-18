@@ -43,6 +43,14 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
+// The haze is traced at an eighth of the screen's size each way, smooth, and these two build a picture of twice
+// that out of it over four frames: one texel of four is new each frame, the others are history, held within two
+// standard deviations of the 20 new texels around them. Beside a light beam those are both bright and dark, so
+// the bound is wide, and a texel without a sample of its own takes the history whole: a moving beam leaves
+// where it was standing as dots along its edges. Here the bound is one deviation and such a texel takes half.
+const fn one(len: usize, fnv: u64, at: usize, words: &'static [u32; 1]) -> Code {
+    Code { len, fnv, from: at, to: at + 4, words, every_host: true }
+}
 &[
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr/larp-nerr
     // f73e22b, via aqu1nex (VODKA #533). Full resolution dispatches
@@ -1882,5 +1890,33 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // CS_ReconstructRaymarchClassifiedNoAlpha 982f3cccd5c04294.
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25c4, &[0x065C_3680]), // v_add_f32 v46, 0, v27: one deviation below the mean (v27 + v27)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25c8, &[0x563C_36F2]), // v_fmac_f32 v30, 1.0, v27: one above it (2.0)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25dc, &[0x5650_34F2]), // v_fmac_f32 v40, 1.0, v26: one above it (2.0)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25f8, &[0x0652_3880]), // v_add_f32 v41, 0, v28: one deviation below the mean (v28 + v28)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x25fc, &[0x564C_38F2]), // v_fmac_f32 v38, 1.0, v28: one above it (2.0)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x261c, &[0x0652_3480]), // v_add_f32 v41, 0, v26: one deviation below the mean (v26 + v26)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x269c, &[0x0638_2A80]), // v_add_f32 v28, 0, v21: one deviation below the mean (v21 + v21)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26a4, &[0x564E_2AF2]), // v_fmac_f32 v39, 1.0, v21: one above it (2.0)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26ac, &[0x063A_2880]), // v_add_f32 v29, 0, v20: one deviation below the mean (v20 + v20)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26bc, &[0x5654_28F2]), // v_fmac_f32 v42, 1.0, v20: one above it (2.0)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26c8, &[0x0644_2C80]), // v_add_f32 v34, 0, v22: one deviation below the mean (v22 + v22)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26d4, &[0x5656_2CF2]), // v_fmac_f32 v43, 1.0, v22: one above it (2.0)
+    one(16640, 0xf0be_87b0_bd37_d69e, 0x26f0, &[0x0002_34F0]), // 0.5 of the history where this frame has no sample (1.0): the v_cndmask_b32's second word
+    // CS_ReconstructRaymarchClassifiedFull d9978c76c746d809.
+    one(18368, 0xdff4_546b_752d_2394, 0x2a24, &[0x0692_4480]), // v_add_f32 v73, 0, v34: one deviation below the mean (v34 + v34)
+    one(18368, 0xdff4_546b_752d_2394, 0x2a28, &[0x568C_44F2]), // v_fmac_f32 v70, 1.0, v34: one above it (2.0)
+    one(18368, 0xdff4_546b_752d_2394, 0x2a54, &[0x0692_4680]), // v_add_f32 v73, 0, v35: one deviation below the mean (v35 + v35)
+    one(18368, 0xdff4_546b_752d_2394, 0x2a60, &[0x568E_46F2]), // v_fmac_f32 v71, 1.0, v35: one above it (2.0)
+    one(18368, 0xdff4_546b_752d_2394, 0x2a74, &[0x0692_3C80]), // v_add_f32 v73, 0, v30: one deviation below the mean (v30 + v30)
+    one(18368, 0xdff4_546b_752d_2394, 0x2a90, &[0x5690_3CF2]), // v_fmac_f32 v72, 1.0, v30: one above it (2.0)
+    one(18368, 0xdff4_546b_752d_2394, 0x2af4, &[0x0686_3880]), // v_add_f32 v67, 0, v28: one deviation below the mean (v28 + v28)
+    one(18368, 0xdff4_546b_752d_2394, 0x2b00, &[0x5696_38F2]), // v_fmac_f32 v75, 1.0, v28: one above it (2.0)
+    one(18368, 0xdff4_546b_752d_2394, 0x2b04, &[0x0646_3480]), // v_add_f32 v35, 0, v26: one deviation below the mean (v26 + v26)
+    one(18368, 0xdff4_546b_752d_2394, 0x2b1c, &[0x0684_3680]), // v_add_f32 v66, 0, v27: one deviation below the mean (v27 + v27)
+    one(18368, 0xdff4_546b_752d_2394, 0x2b20, &[0x5694_36F2]), // v_fmac_f32 v74, 1.0, v27: one above it (2.0)
+    one(18368, 0xdff4_546b_752d_2394, 0x2b24, &[0x568A_34F2]), // v_fmac_f32 v69, 1.0, v26: one above it (2.0)
+    one(18368, 0xdff4_546b_752d_2394, 0x2b44, &[0x0002_3CF0]), // 0.5 of the history where this frame has no sample (1.0): the v_cndmask_b32's second word
 ]
 }
