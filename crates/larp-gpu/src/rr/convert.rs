@@ -18,6 +18,7 @@ use crate::host::HostList;
 
 pub(super) const NOV: f32 = 0.5;
 pub(super) const UNWRITTEN: f32 = 0.5;
+pub(super) const LOBE_AGREEMENT: f32 = 0.5;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const REACTIVE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
@@ -47,18 +48,19 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n#define LOBE_AGREEMENT {:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
             u32::from(self.gloss),
             self.specular,
-            UNWRITTEN
+            UNWRITTEN,
+            LOBE_AGREEMENT
         )
     }
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -77,6 +79,7 @@ Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
+Texture2D<float4> lobe_in : register(t6);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
@@ -153,6 +156,16 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
+    if ((flags & 4u) != 0u) {
+        float4 lobe = lobe_in[id.xy];
+        float3 lobe_n = oct24(lobe.rgb);
+        float lobe_length_squared = dot(lobe_n, lobe_n);
+        lobe_n = lobe_length_squared > 1e-12 ? lobe_n * rsqrt(lobe_length_squared) : n;
+        if (dot(lobe_n, n) > LOBE_AGREEMENT) {
+            n = lobe_n;
+            roughness = saturate(lobe.a);
+        }
+    }
 #if SPECULAR == 2
     float3 x2 = specular * specular;
     specular = x2 * (2.0 - x2);
@@ -230,8 +243,8 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// The views of one conversion: the seven inputs' and the five outputs'.
+const VIEWS: u32 = 12;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -487,6 +500,7 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    lobe: Option<&ID3D12Resource>,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -508,13 +522,15 @@ fn make_views(
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
+        let lobe_format = lobe.map_or(FORMAT, |l| l.GetDesc().Format);
+        device.CreateShaderResourceView(lobe, Some(&srv(lobe_format)), at(6));
         for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: guide.format(),
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
+            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(7 + i));
         }
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
@@ -523,7 +539,7 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool, lobe: bool) -> [u32; 16] {
     if let Some(v) = &view {
         if v.scale[0] <= 0.0 || v.scale[1] <= 0.0 {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -533,7 +549,7 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: b
         }
     }
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let flags = u32::from(hit) | (u32::from(reactive) << 1) | (u32::from(lobe) << 2);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -557,6 +573,7 @@ pub(super) fn record(
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
+    lobe: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
 ) -> Result<Outputs, String> {
@@ -568,8 +585,8 @@ pub(super) fn record(
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, lobe, &present);
+    let words = constants(render, view, hit.is_some(), color.is_some(), lobe.is_some());
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -663,18 +680,40 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_twelve_views_a_slot() {
+        assert_eq!(VIEWS, 12);
+        assert_eq!(ring_descriptors(RING_SLOTS), 12 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 24 * RING_SLOTS as u32);
+    }
+
+    #[test]
+    fn the_root_table_names_every_view_of_a_slot() {
+        assert!(SOURCE.contains("SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=5)"));
+        assert_eq!(7 + GUIDES.len() as u32, VIEWS);
+    }
+
+    #[test]
+    fn the_specular_lobe_replaces_the_guide_only_under_its_flag_and_where_it_agrees() {
+        let block = block_after("if ((flags & 4u) != 0u) {");
+        assert!(block.contains("float4 lobe = lobe_in[id.xy];"));
+        assert!(block_after("if (dot(lobe_n, n) > LOBE_AGREEMENT) {").contains("roughness = saturate(lobe.a);"));
+        assert_eq!(SOURCE.matches("lobe_in[").count(), 1);
+    }
+
+    #[test]
+    fn the_lobe_flag_is_the_third_bit() {
+        let words = constants([8, 8], None, false, false, true);
+        assert_eq!(words[15], 4);
+        let words = constants([8, 8], None, true, true, false);
+        assert_eq!(words[15], 3);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 12 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 12 * 32);
     }
 
     #[test]
@@ -742,8 +781,8 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
+        let first = record(&list, size, kinds, &inputs, None, None, None, None).unwrap();
+        let second = record(&list, size, kinds, &inputs, None, Some(&textures[1]), Some(&textures[0]), None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");

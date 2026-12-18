@@ -8976,6 +8976,11 @@ impl State {
         {
             crate::rr::note_hit_distance(resource);
         }
+        if p.stages.iter().any(|s| s.shader.hash == crate::rr::SPECULAR_LOBE_PROGRAM)
+            && let Some(resource) = self.resolve_table_resource(true, 1, crate::rr::SPECULAR_LOBE_ENTRY_DWORDS)
+        {
+            crate::rr::note_specular_lobe(resource);
+        }
     }
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made

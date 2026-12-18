@@ -46,6 +46,7 @@ static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+static LOBE: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
@@ -404,6 +405,13 @@ pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
 
+pub(crate) const SPECULAR_LOBE_PROGRAM: &str = "f0c91b4d2578f5bf";
+pub(crate) const SPECULAR_LOBE_ENTRY_DWORDS: u32 = 3 * 8;
+
+pub(crate) fn note_specular_lobe(resource: usize) {
+    *LOBE.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+}
+
 /// Whether `LARP_RR_<name>` (or `DARNER_RR_<name>`) turns a part of the
 /// guides off: read once, as the environment is the launch's.
 fn turned_off(cell: &OnceLock<bool>, larp: &str, darner: Option<&str>) -> bool {
@@ -423,6 +431,15 @@ fn translation_off() -> bool {
 fn hit_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
+}
+
+fn lobe_wanted(flag: Option<bool>) -> bool {
+    flag == Some(true)
+}
+
+fn lobe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| lobe_wanted(env_flag("LARP_RR_LOBE")))
 }
 
 pub(crate) fn camera_view(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<View> {
@@ -445,11 +462,53 @@ fn view(camera: Option<View>, fresh: &std::ops::RangeInclusive<u64>) -> Option<V
     if camera_off() {
         return None;
     }
-    let mut v = camera.or_else(|| probed_view(fresh))?;
+    let from_title = camera.is_some();
+    let v = camera.or_else(|| probed_view(fresh));
+    note_view_source(ViewSource::of(from_title, v.is_some()));
+    let mut v = v?;
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
     Some(v)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ViewSource {
+    Title = 1,
+    Probe = 2,
+    None = 3,
+}
+
+impl ViewSource {
+    fn of(from_title: bool, found: bool) -> ViewSource {
+        match (from_title, found) {
+            (true, _) => ViewSource::Title,
+            (false, true) => ViewSource::Probe,
+            (false, false) => ViewSource::None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ViewSource::Title => "the title's viewport record",
+            ViewSource::Probe => "the probed reflection dispatch",
+            ViewSource::None => "nowhere (no camera matrices passed)",
+        }
+    }
+}
+
+static VIEW_SOURCE: AtomicU8 = AtomicU8::new(0);
+static VIEW_SOURCE_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+fn note_view_source(source: ViewSource) {
+    if VIEW_SOURCE.swap(source as u8, Relaxed) == source as u8 {
+        return;
+    }
+    let changes = VIEW_SOURCE_CHANGES.fetch_add(1, Relaxed) + 1;
+    if changes <= 10 || changes.is_multiple_of(1000) {
+        tracing::info!(changes, "Ray Reconstruction: camera matrices from {}", source.label());
+    }
 }
 
 // Both SR and RR call took() on success. This survives the periodic reset
@@ -489,6 +548,7 @@ pub(crate) fn creation_failed() {
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    let _ = LOBE.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
 }
 
@@ -574,6 +634,47 @@ fn hit_texture(
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("Ray Reconstruction: specular hit distance not taken (stale frame, unreadable, or not R32/R16 float); hit output absent (said once)");
+        }
+    }
+    taken
+}
+
+fn lobe_format_taken(format: u32) -> bool {
+    matches!(format, 2 | 10 | 11 | 24 | 28 | 87)
+}
+
+fn lobe_texture(
+    list: &HostList,
+    fresh: &std::ops::RangeInclusive<u64>,
+    held: &mut Vec<crate::resource::Held>,
+    render: [u32; 2],
+) -> Option<ID3D12Resource> {
+    if !lobe_on() {
+        return None;
+    }
+    let noted = *LOBE.lock().unwrap_or_else(|e| e.into_inner());
+    let prepared = noted
+        .filter(|(_, frame)| fresh.contains(frame))
+        .and_then(|(res, _)| prepared_texture(list, res, "specular lobe", held, render).ok());
+    let format = prepared.as_ref().map(|t| unsafe { t.GetDesc() }.Format.0 as u32);
+    static SAID_FORMAT: AtomicBool = AtomicBool::new(false);
+    if let (Some(t), Some(format)) = (&prepared, format)
+        && !SAID_FORMAT.swap(true, Relaxed)
+    {
+        let desc = unsafe { t.GetDesc() };
+        tracing::info!(
+            format,
+            width = desc.Width,
+            height = desc.Height,
+            taken = lobe_format_taken(format),
+            "Ray Reconstruction: specular lobe texture seen"
+        );
+    }
+    let taken = prepared.filter(|_| format.is_some_and(lobe_format_taken));
+    if taken.is_none() && noted.is_some() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("Ray Reconstruction: specular lobe not taken (stale frame, smaller than the render size, or not a 4-channel unorm/float format); G-buffer normals and roughness used (said once)");
         }
     }
     taken
@@ -680,7 +781,8 @@ pub(crate) fn gather(
                 tracing::warn!("Ray Reconstruction: specular motion vectors not taken (slot unreadable, or format is not R32G32/R16G16 float); none passed to RR (said once)");
             }
         }
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let lobe = lobe_texture(list, &fresh, &mut held, render);
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), lobe.as_ref(), color, view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -831,6 +933,30 @@ mod tests {
     #[test]
     fn default_rr_preset_is_f() {
         assert_eq!(preset(), 6);
+    }
+
+    #[test]
+    fn the_lobe_is_read_only_through_a_linear_four_channel_format() {
+        for format in [2, 10, 11, 24, 28, 87] {
+            assert!(lobe_format_taken(format), "{format}");
+        }
+        for format in [27, 29, 88, 91, 41, 54] {
+            assert!(!lobe_format_taken(format), "{format}");
+        }
+    }
+
+    #[test]
+    fn the_specular_lobe_guide_waits_for_an_explicit_yes() {
+        assert!(!lobe_wanted(None));
+        assert!(!lobe_wanted(Some(false)));
+        assert!(lobe_wanted(Some(true)));
+    }
+
+    #[test]
+    fn the_title_camera_is_named_before_the_probe() {
+        assert_eq!(ViewSource::of(true, true), ViewSource::Title);
+        assert_eq!(ViewSource::of(false, true), ViewSource::Probe);
+        assert_eq!(ViewSource::of(false, false), ViewSource::None);
     }
 
     #[test]
