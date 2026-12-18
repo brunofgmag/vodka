@@ -6,7 +6,7 @@
 //! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -18,7 +18,14 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
-static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+// Publish one outcome so F10 and the renderer agree after a swap-chain retry.
+const PENDING: u8 = 0;
+const QUERY_FAILED: u8 = 1;
+const DISPLAY_SDR: u8 = 2;
+const BUFFER_FORMAT: u8 = 3;
+const COLOR_SPACE_FAILED: u8 = 4;
+const ACTIVE: u8 = 5;
+static HDR_OUTPUT: AtomicU8 = AtomicU8::new(PENDING);
 /// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 
@@ -47,17 +54,33 @@ fn asked_on(value: &str) -> bool {
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
-    HDR_ACTIVE.load(Ordering::Relaxed)
+    HDR_OUTPUT.load(Ordering::Relaxed) == ACTIVE
 }
 
 /// Status string for the in-game F10 settings menu.
 pub fn status() -> String {
-    if hdr_active() {
-        format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
-    } else if hdr_enabled() {
-        "Requested, but Windows HDR is off on this display (running SDR).".into()
-    } else {
-        String::new()
+    if !hdr_enabled() {
+        return String::new();
+    }
+    output_status(HDR_OUTPUT.load(Ordering::Relaxed))
+}
+
+fn output_status(outcome: u8) -> String {
+    match outcome {
+        ACTIVE => format!("Active: HDR10 (paper white {:.0} nits).", paper_white()),
+        QUERY_FAILED => "SDR: could not query the display via DXGI.".into(),
+        DISPLAY_SDR => "SDR: the queried display is not in HDR10 mode.".into(),
+        BUFFER_FORMAT => "SDR: the swap chain lacks the required 10-bit format.".into(),
+        COLOR_SPACE_FAILED => "SDR: the swap chain rejected HDR10.".into(),
+        _ => "HDR10 requested; waiting for display setup.".into(),
+    }
+}
+
+fn swap_outcome(want_hdr: bool, ok: bool) -> u8 {
+    match (want_hdr, ok) {
+        (false, _) => BUFFER_FORMAT,
+        (true, false) => COLOR_SPACE_FAILED,
+        (true, true) => ACTIVE,
     }
 }
 
@@ -188,6 +211,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             return None;
         }
         let Some(d) = output_desc() else {
+            HDR_OUTPUT.store(QUERY_FAILED, Ordering::Relaxed);
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
             return None;
         };
@@ -199,6 +223,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             "HDR display output queried via DXGI"
         );
         if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+            HDR_OUTPUT.store(DISPLAY_SDR, Ordering::Relaxed);
             tracing::warn!(
                 color_space = d.ColorSpace.0,
                 "HDR: Windows display is not in HDR mode; falling back to SDR"
@@ -236,14 +261,18 @@ pub fn display_info() -> Option<[f32; 3]> {
 /// Configures the swap chain color space for HDR10 when HDR10 is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    let capable = display_info().is_some();
+    let want_hdr = capable && format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
+    // Keep the original display query result when no HDR output was found.
+    if capable {
+        HDR_OUTPUT.store(swap_outcome(want_hdr, ok), Ordering::Relaxed);
+    }
     if want_hdr {
         if ok {
             if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
@@ -273,6 +302,15 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_status_distinguishes_display_and_swap_chain_failures() {
+        assert!(output_status(QUERY_FAILED).contains("DXGI"));
+        assert!(output_status(DISPLAY_SDR).contains("display is not in HDR10"));
+        assert!(output_status(swap_outcome(false, true)).contains("10-bit"));
+        assert!(output_status(swap_outcome(true, false)).contains("rejected"));
+        assert_eq!(swap_outcome(true, true), ACTIVE);
+    }
 
     #[test]
     fn pq_ends_and_order() {
