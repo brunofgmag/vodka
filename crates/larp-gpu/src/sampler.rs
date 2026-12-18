@@ -276,6 +276,13 @@ mod tests {
     }
 
     #[test]
+    fn the_secondary_bias_stays_off_without_the_switch() {
+        if std::env::var_os(SECONDARY_MIP_BIAS).is_none() {
+            assert!(!secondary_bias_enabled());
+        }
+    }
+
+    #[test]
     fn disabled_secondary_bias_ignores_word_12_and_preserves_primary() {
         assert_eq!(level_bias(0.0, -1.5, false).to_bits(), 0.0f32.to_bits());
         assert_eq!(level_bias(-0.0, -1.5, false).to_bits(), (-0.0f32).to_bits());
