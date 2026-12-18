@@ -80,6 +80,11 @@ const TITLE_HALF_SUM: [u32; 20] = [
 /// title reads it, moved to `v1`). Through [`super::emit`] (its retries included), as on a host of
 /// 64-lane waves.
 fn translated(body: &[u32]) -> Result<HostShader, ShaderError> {
+    translated_on(false, body)
+}
+
+/// [`translated`], on a host of 32-lane waves (`host32`) or of 64.
+fn translated_on(host32: bool, body: &[u32]) -> Result<HostShader, ShaderError> {
     let mut words = vec![s_mov_b32(5, 0x80)];
     words.extend_from_slice(&s_load_dwordx4(8, 4));
     words.extend_from_slice(body);
@@ -123,7 +128,7 @@ fn translated(body: &[u32]) -> Result<HostShader, ShaderError> {
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let was = lower::TEST_HOST_WAVE32.replace(Some(false));
+    let was = lower::TEST_HOST_WAVE32.replace(Some(host32));
     let r = (|| {
         let p = ir::build(&native.code, native.wave64, native.vgprs)?;
         let st = structure::structure(&p)?;
@@ -257,4 +262,34 @@ fn a_16_bit_wave_sum_where_not_every_lane_runs_translates_on_a_64_lane_host() {
         bounded.iter().any(|o| o.starts_with("dx.op.unaryBits")),
         "{bounded:?}"
     );
+}
+
+/// A first-lane read behind a bound check, on a host of 32-lane waves: the halves exchange
+/// whether each has a lane here and its first lane's value (read back as the lower half's
+/// flag, the upper's, the lower's value, the upper's), and the upper half's value is taken
+/// only where it alone has a lane, in one select. As two nested selects an RTX 5070 Ti took
+/// the upper half's with a lane in the lower half.
+#[test]
+fn a_first_lane_behind_a_bound_check_takes_the_upper_halfs_in_one_select() {
+    // v_readlane_b32 s3, v1, 0 (unused: it makes the halves exchange);
+    // v_readfirstlane_b32 s7, v0; v_mov_b32 v1, s7
+    let body = [BOUND, 0xD760_0003, 0x0001_0101, vop1(0x02, 7, 256), vop1(0x01, 1, 7)];
+    let dxil = translated_on(true, &body).expect("translates").dxil;
+    let mut insts = Vec::new();
+    lower::int_image_load_tests::dxil_records(&dxil, |block, code, ops| {
+        if block == 12 {
+            insts.push((code, ops.to_vec()));
+        }
+    });
+    // Function records: 20 a load, 28 a compare (32 equal, 33 not equal), 2 a binary operation
+    // (10 and), 29 a select of [if true, if false, condition]. An operand counts instructions
+    // back from its own.
+    let w = insts
+        .windows(8)
+        .find(|w| w.iter().map(|i| i.0).eq([20, 20, 20, 20, 28, 28, 2, 29]))
+        .expect("four loads, two compares, an and, one select");
+    assert_eq!((w[4].1[0], w[4].1[2]), (4, 32), "the lower half has no lane here");
+    assert_eq!((w[5].1[0], w[5].1[2]), (4, 33), "the upper half has one");
+    assert_eq!(w[6].1, [2, 1, 10], "both");
+    assert_eq!(w[7].1, [4, 5, 1], "then the upper half's value, else the lower half's");
 }
