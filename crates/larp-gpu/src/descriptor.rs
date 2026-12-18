@@ -2037,6 +2037,9 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        // Only counts (`texevents::add` is a no-op without diagnostics), and its lookup
+        // takes two global locks per view: skip it in release builds.
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, &view);
     }
