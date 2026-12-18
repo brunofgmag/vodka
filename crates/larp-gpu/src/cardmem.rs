@@ -690,7 +690,7 @@ impl Look {
         if frame < self.frame || frame > self.frame.saturating_add(1) {
             self.over_since = None;
         }
-        if pressure_figures(figures).is_some_and(|f| f.used > f.target()) {
+        if usable_figures(figures).is_some_and(|f| f.used > f.target()) {
             self.over_since.get_or_insert(frame);
         } else {
             self.over_since = None;
@@ -700,7 +700,7 @@ impl Look {
     }
 
     fn demote_due(&self, pending: u64, force: bool) -> bool {
-        let Some(f) = pressure_figures(self.figures) else { return false };
+        let Some(f) = usable_figures(self.figures) else { return false };
         let sustained = self.over_since.is_some_and(|first| self.frame.saturating_sub(first) >= 2);
         (force || f.budget < SHARE_UNDER)
             && (f.used >= f.budget || sustained)
