@@ -108,7 +108,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
     {
         return mb << 20;
     }
-    match figures {
+    match crate::cardmem::usable_figures(figures) {
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
@@ -529,6 +529,7 @@ mod tests {
         const GIB: u64 = 1 << 30;
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
         assert_eq!(select_block_size(None, None), BLOCK);
+        assert_eq!(select_block_size(None, card(0, GIB)), BLOCK);
         assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
