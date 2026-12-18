@@ -884,13 +884,13 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
 fn managed_pagefile_drive(configured: &str, existing: &str) -> Option<u8> {
     let configured = configured.trim_end_matches('\0');
     existing.split('\0').find_map(|entry| {
-        let path = entry.trim().trim_start_matches(r"\??\");
+        let path = entry.trim().trim_start_matches("\\??\\");
         let (&drive, rest) = path.as_bytes().split_first()?;
         if !drive.is_ascii_alphabetic() || !rest.eq_ignore_ascii_case(br":\pagefile.sys") {
             return None;
         }
         let managed = configured.split('\0').any(|entry| {
-            let mut fields = entry.trim().trim_start_matches(r"\??\").split_ascii_whitespace();
+            let mut fields = entry.trim().trim_start_matches("\\??\\").split_ascii_whitespace();
             let name = fields.next().unwrap_or_default();
             // A wildcard mixed with custom sizes cannot identify which drive can grow.
             let auto = name.eq_ignore_ascii_case(r"?:\pagefile.sys") && !configured.contains('\0');
