@@ -353,10 +353,7 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target but within budget asks for: the farthest
 /// bands thinned by one level, the middle and nearest whole.
 const CARD_OVER_MOST: u32 = 1;
-/// Frames in a row under pressure before a level is taken (about a second at
-/// 30 fps): one level at a time lets the cache and heaps settle instead of
-/// thinning every band at once.
-const RAISE_FRAMES: u32 = 30;
+const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
@@ -828,10 +825,8 @@ fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<F
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.) Set to 12 GiB so a 12 GB card,
-/// whose DXGI budget is about 10.5-11 GiB, gets the shared copies and the
-/// tight-budget policies its load near the target needs.
-const SHARE_UNDER: u64 = 12 << 30;
+/// size: a card of 10 GB has about 9.)
+const SHARE_UNDER: u64 = 10 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
