@@ -531,9 +531,6 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
                 }
             }
         }
-        std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
-            return a.taken < b.taken || (a.taken == b.taken && a.heap < b.heap);
-        });
         for (const auto& pool : pools) {
             if (!pool.movable()) continue;
             *free += pool.elsewhere;
@@ -551,8 +548,21 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
             const auto scan = heaps->sparse_scan.fetch_add(1, std::memory_order_relaxed);
             last_sparse.page = larp_d3d12ma_sparse_page(scan, found.size(), cap);
         }
-        for (UINT64 i = last_sparse.page * cap; i < found.size() && *count < cap; ++i) {
-            const auto& c = found[i];
+        const auto first = last_sparse.page * cap;
+        const auto size = (std::min)(cap, static_cast<UINT64>(found.size()) - first);
+        if (!size) return S_OK;
+        auto begin = found.begin() + first;
+        auto end = begin + size;
+        const auto order = [](const Candidate& a, const Candidate& b) {
+            return a.taken < b.taken || (a.taken == b.taken && a.heap < b.heap);
+        };
+        // Selection needs the same page as a full sort. Partition around its
+        // bounds and only sort the entries the caller will see.
+        if (begin != found.begin()) std::nth_element(found.begin(), begin, found.end(), order);
+        if (end != found.end()) std::nth_element(begin, end, found.end(), order);
+        std::sort(begin, end, order);
+        for (auto it = begin; it != end; ++it) {
+            const auto& c = *it;
             if (*count < 64) last_sparse.revisions[*count] = pools[c.pool].revision;
             sparse[(*count)++] = c.heap;
         }
