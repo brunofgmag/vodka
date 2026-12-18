@@ -9782,14 +9782,29 @@ impl State {
             return Some(first);
         }
         let (first, taken) = host.dynamic_batch(n, BUNDLE_SLOTS_AT_ONCE)?;
-        // The unused tail still belongs to this list. Keep it available for
-        // single descriptors rather than stranding it behind the next bundle.
+        self.hold_bundle_batch(heap_key, first, n, taken);
+        Some(first)
+    }
+
+    fn hold_bundle_batch(&mut self, heap_key: usize, first: u32, n: u32, taken: u32) {
+        self.dynamic.push((heap_key, first, taken));
+        // An exact allocation (e.g. a 48-view SRV bundle) has no tail to
+        // cache. Replacing either cursor would strand its slots until reset.
+        if taken == n {
+            return;
+        }
+        // Keep the larger old tail for singles. A 32-slot batch under
+        // pressure can leave less room than the other old tail. Prefer
+        // that tail if it belongs to this heap. The full grant remains
+        // recorded above until the list retires.
         if self.bundle_slots.remaining.len() > self.singles.remaining.len() {
             std::mem::swap(&mut self.singles, &mut self.bundle_slots);
         }
-        self.dynamic.push((heap_key, first, taken));
-        self.bundle_slots = SingleSlots { heap: heap_key, remaining: first + n..first + taken };
-        Some(first)
+        let remaining = first + n..first + taken;
+        if self.bundle_slots.heap == heap_key && self.bundle_slots.remaining.len() > remaining.len() {
+            return;
+        }
+        self.bundle_slots = SingleSlots { heap: heap_key, remaining };
     }
 
     /// Sample after the record read. A prior binding can have moved or
@@ -14921,6 +14936,61 @@ mod tests {
         }).unwrap();
         assert_eq!(state.byte_views[&(7, [2; 4], 0)], 12);
         assert_eq!(state.singles.take(7), Some(13));
+    }
+
+    #[test]
+    fn exact_bundle_refill_preserves_both_unused_descriptor_ranges() {
+        let mut state = State::default();
+        // One single from a batch of 16, then a 25-view bundle from a batch of 64.
+        state.dynamic.push((7, 2, 16));
+        state.singles = SingleSlots { heap: 7, remaining: 3..18 };
+        state.hold_bundle_batch(7, 18, 25, 64);
+        // Neither tail fits 48. The new allocation has no tail of its own.
+        state.hold_bundle_batch(7, 82, 48, 48);
+        assert_eq!(state.dynamic, [(7, 2, 16), (7, 18, 64), (7, 82, 48)]);
+        assert_eq!(state.singles.remaining.len() + state.bundle_slots.remaining.len(), 54);
+        assert_eq!(state.singles.run(7, 15), Some(3));
+        assert_eq!(state.bundle_slots.run(7, 39), Some(43));
+        assert_eq!(state.singles.take(7), None);
+        assert_eq!(state.bundle_slots.run(7, 1), None);
+    }
+
+    #[test]
+    fn partial_bundle_refill_keeps_the_two_larger_same_heap_ranges() {
+        for (used, next, single, bundle) in [(1, 25, 3, 68), (2, 24, 67, 4)] {
+            let mut state = State::default();
+            state.dynamic.push((7, 2, 16));
+            state.singles = SingleSlots { heap: 7, remaining: 2 + used..18 };
+            state.hold_bundle_batch(7, 18, 25, 64);
+            assert_eq!(state.bundle_slots.run(7, next), Some(43));
+            // Both old tails (15 and 14) are too short for 24. Under pressure
+            // the heap grants 32, so caching the fresh 8 would strand 14.
+            state.hold_bundle_batch(7, 82, 24, 32);
+            assert_eq!(state.dynamic, [(7, 2, 16), (7, 18, 64), (7, 82, 32)]);
+            assert_eq!(state.bundle_slots.run(7, 15), None);
+            assert_eq!(state.bundle_slots.run(7, 14), Some(bundle));
+            assert_eq!(state.singles.run(7, 15), Some(single));
+            assert_eq!(state.bundle_slots.take(7), None);
+            assert_eq!(state.singles.take(7), None);
+        }
+    }
+
+    #[test]
+    fn partial_bundle_refill_compares_only_the_displaced_range_on_this_heap() {
+        // The fresh 8 wins a tie, replaces 7, and replaces a foreign 14.
+        // Keep a local 14 even when the single cursor is on another heap.
+        let cases = [(7, 7, 31, 106), (7, 7, 32, 106), (8, 7, 25, 68), (7, 8, 25, 106)];
+        for (single_heap, bundle_heap, next, start) in cases {
+            let mut state = State::default();
+            state.dynamic.push((single_heap, 2, 16));
+            state.singles = SingleSlots { heap: single_heap, remaining: 3..18 };
+            state.hold_bundle_batch(bundle_heap, 18, 25, 64);
+            assert_eq!(state.bundle_slots.run(bundle_heap, next), Some(43));
+            state.hold_bundle_batch(7, 82, 24, 32);
+            assert_eq!(state.bundle_slots.run(8, 1), None);
+            assert_eq!(state.bundle_slots.run(7, 8), Some(start));
+            assert_eq!(state.singles.run(single_heap, 15), Some(3));
+        }
     }
 
     #[test]
