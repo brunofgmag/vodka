@@ -215,11 +215,16 @@ fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
     card.filter(|f| f.budget != 0)
 }
 
+/// The system's local-memory budget as limited by the launch setting.
+pub(crate) fn effective_budget(system: u64) -> u64 {
+    let asked = ASKED.load(Relaxed);
+    if asked == 0 { system } else { system.min(asked) }
+}
+
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
-    let asked = ASKED.load(Relaxed);
     crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: effective_budget(system),
         system,
         used,
     })

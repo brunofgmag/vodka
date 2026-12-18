@@ -214,15 +214,13 @@ fn impaired(s: &AdvisorSample) -> bool {
     }
 }
 
-/// The card's memory full whatever the frame rate: the layer's streaming
-/// past its target, or the card past its budget, which Windows makes up
-/// for by moving the rest into shared GPU memory.
-fn vram_spills(s: &AdvisorSample) -> bool {
+/// Streaming pressure or use above the effective local-memory budget.
+fn vram_over_limit(s: &AdvisorSample) -> bool {
     s.pressure_level >= VRAM_FULL_LEVEL || s.vram.is_some_and(|v| v.used > v.budget)
 }
 
 fn vram_full(s: &AdvisorSample) -> bool {
-    vram_spills(s)
+    vram_over_limit(s)
         || (impaired(s)
             && s.vram.is_some_and(|v| {
                 v.share_at_least(VRAM_NEAR_SHARE)
@@ -1007,15 +1005,16 @@ fn tick(now: Instant, fps: Option<f32>) {
 /// own atomics, on the worker.
 fn gather(fps: Option<f32>) -> AdvisorSample {
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
-    let usage = |group: usize| {
-        groups.map(|g| Usage { used: g[group][1], budget: g[group][0] }).filter(|u| u.budget > 0)
-    };
+    let usage = |budget, used| (budget > 0).then_some(Usage { budget, used });
+    let (vram, shared) = groups.map_or((None, None), |[local, shared]| {
+        (usage(crate::cardmem::effective_budget(local[0]), local[1]), usage(shared[0], shared[1]))
+    });
     let [_, _, _, waiting] = crate::pipeline::host_counts();
     AdvisorSample {
         fps,
         gpu_busy: super::perf::gpu_busy(),
-        vram: usage(0),
-        shared: usage(1),
+        vram,
+        shared,
         pressure_level: crate::cardmem::pressure_level(),
         commit_left: crate::host::available_commit_headroom(),
         compiling: waiting,
