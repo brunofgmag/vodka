@@ -147,6 +147,50 @@ fn unresolved_growth_holds_the_fifo_until_allocation_is_known() {
 }
 
 #[test]
+fn full_read_repairs_an_incomplete_initial_texture_at_the_expected_base() {
+    for mut r in [texture_2d(), texture_array()] {
+        let mut store = Store::default();
+        let levels = levels_of(&r);
+        fresh(&mut r, (BASE.first, levels));
+        // The first publication can lack a mip or a whole array slice.
+        if r.changes[0].shape.as_ref().unwrap().layout().slices == 1 {
+            r.changes[0].done.remove(&(5, 0));
+        }
+        advance_with(&mut store, HANDLE, &mut r, |_, _, _, _, _, _| {});
+        assert_eq!(r.shown.as_ref().unwrap().0, BASE.first);
+        assert!(!r.shown_whole && store.by_name.is_empty());
+
+        let delta = level_delta(&r, 1);
+        assert_eq!(delta, (1, BASE.first));
+        let recovery = fresh(&mut r, delta);
+        let shape = r.changes[0].shape.clone().unwrap();
+        let bytes = shape.layout().size as usize;
+        assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes - 1), delta);
+        let new = read_levels(&r, &r.changes[0], &shape, 0, bytes);
+        assert_eq!(new, (1, levels));
+        let slices = shape.layout().slices;
+        let mut pieces: Vec<_> = (new.0..new.1)
+            .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+            .collect();
+        let c = &mut r.changes[0];
+        c.done.clear();
+        // A full-size read alone is insufficient. While the last piece is
+        // missing, retained levels must still come from the old texture.
+        let last = pieces.pop().unwrap();
+        record_pieces(c, new, slices, pieces);
+        assert_eq!(c.new, delta);
+        assert_eq!(missing_pieces(&shape, new, &c.done), 1);
+        record_pieces(c, new, slices, vec![last]);
+        assert_eq!(c.new, new);
+        advance_with(&mut store, HANDLE, &mut r, |_, _, _, _, _, ops| {
+            assert!(ops.is_empty());
+        });
+        assert!(r.shown_whole && Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &recovery));
+        assert_eq!(store.by_name.len(), 1);
+    }
+}
+
+#[test]
 fn full_read_can_bridge_a_failed_growth_only_after_every_piece_lands() {
     let mut store = Store::default();
     let mut r = texture_2d();
