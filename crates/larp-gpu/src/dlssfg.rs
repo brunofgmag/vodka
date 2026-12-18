@@ -2232,6 +2232,15 @@ fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32
     }
 }
 
+// The running log samples one present every ten seconds. Count valid
+// intervals and 1x reports in F10's short window, excluding empty bytes.
+fn recent_present_counts(history: u64) -> (usize, usize) {
+    let counts = history.to_ne_bytes();
+    let samples = counts.iter().filter(|&&n| n != 0).count();
+    let singles = counts.iter().filter(|&&n| n == 1).count();
+    (samples, singles)
+}
+
 /// Counts are generated frames. Streamline's observations include the real
 /// frame too. None means the requested mode hasn't taken effect yet.
 fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
@@ -2685,7 +2694,8 @@ fn streamline_frame(
     let state = crate::streamline::dlssg_state();
     // This reading covers the preceding interval. Exclude transitions and
     // record it before F9 applies its post-rearm grace estimate.
-    SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
+    let history = recent_presents(SL_PRESENTS.load(Relaxed), continuous, state);
+    SL_PRESENTS.store(history, Relaxed);
     let (status, presented) = if let Some((status, presented, most)) = state {
         // The panel's shown rate (F9) counts only the frames Streamline actually
         // generated. Allow a brief post-rearm grace window (5 presents) so
@@ -2716,11 +2726,16 @@ fn streamline_frame(
         let mut last = held(&LAST);
         if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
             *last = Some(Instant::now());
+            let (recent_samples, recent_1x) = recent_present_counts(history);
             tracing::info!(
                 status = format_args!("{status:#x}"),
                 presented_each = presented,
                 most_generated = most,
                 hudless = has_hudless,
+                focused,
+                focus_regained,
+                recent_samples,
+                recent_1x,
                 "DLSS frame generation: running"
             );
         }
@@ -3329,6 +3344,31 @@ mod tests {
             seen = recent_presents(seen, true, Some((0, 2, 1)));
         }
         assert!(dlss_status(1, 3, Some(seen)).ends_with("2.0x."));
+    }
+
+    #[test]
+    fn running_log_distinguishes_isolated_and_repeated_single_presents() {
+        use super::recent_present_counts;
+
+        let mut history = 0;
+        assert_eq!(recent_present_counts(history), (0, 0));
+        for _ in 0..7 {
+            history = recent_presents(history, true, Some((0, 2, 1)));
+        }
+        history = recent_presents(history, true, Some((0, 1, 1)));
+        assert_eq!(recent_present_counts(history), (8, 1));
+        for _ in 0..7 {
+            history = recent_presents(history, true, Some((0, 1, 1)));
+        }
+        assert_eq!(recent_present_counts(history), (8, 8));
+        history = recent_presents(history, true, Some((0, 4, 3)));
+        assert_eq!(recent_present_counts(history), (8, 7));
+
+        history = recent_presents(history, false, Some((0, 1, 1)));
+        assert_eq!(recent_present_counts(history), (0, 0));
+        history = recent_presents(history, true, Some((0, 1, 1)));
+        assert_eq!(recent_present_counts(history), (1, 1));
+        assert_eq!(recent_present_counts(recent_presents(history, true, None)), (0, 0));
     }
 
     #[test]
