@@ -1157,7 +1157,7 @@ pub(crate) fn dlssg(on: bool, count: u32, recompose: bool) -> Option<u32> {
                 );
             }
             GIVEN.store(options_key(on, try_count, recompose), Relaxed);
-            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            tracing::info!(on, count = try_count, recompose, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
         // A refusal could be specific to the UI option. Retry ordinary FG

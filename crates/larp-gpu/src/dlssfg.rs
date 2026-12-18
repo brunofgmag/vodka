@@ -1366,6 +1366,7 @@ struct Presenting {
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     ui_alpha: Option<([u32; 2], ID3D12Resource)>,
+    ui_kept: bool,
     ui_refused: Option<u32>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
@@ -1409,6 +1410,7 @@ impl Presenting {
             lists: Vec::new(),
             pictures: None,
             ui_alpha: None,
+            ui_kept: false,
             ui_refused: None,
             feature: None,
             refused: None,
@@ -1459,6 +1461,7 @@ impl Presenting {
         self.feature = None;
         self.refused = None;
         self.ui_alpha = None;
+        self.ui_kept = false;
         self.ui_refused = None;
     }
 
@@ -2325,6 +2328,28 @@ fn mask_supported(plane: DXGI_FORMAT, back: DXGI_FORMAT, panel: bool) -> bool {
     !panel && rgba(plane) && (rgba(back) || back == DXGI_FORMAT_R10G10B10A2_UNORM)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiMask {
+    Off,
+    Plane,
+    Empty,
+}
+
+fn ui_mask(planes: [Option<DXGI_FORMAT>; 2], back: DXGI_FORMAT, panel: bool, kept: bool) -> UiMask {
+    match planes {
+        [Some(plane), None] if mask_supported(plane, back, panel) => UiMask::Plane,
+        [None, None] if kept && !panel => UiMask::Empty,
+        _ => UiMask::Off,
+    }
+}
+
+fn note_ui_mask(mask: UiMask, planes: usize, panel: bool) {
+    static LAST: Mutex<Option<UiMask>> = Mutex::new(None);
+    if held(&LAST).replace(mask) != Some(mask) {
+        tracing::info!(?mask, planes, panel, "DLSS frame generation: interface mask");
+    }
+}
+
 /// The title presents a frame with DLSS chosen, `count` frames to be
 /// generated to each. Its camera and inputs are given to Streamline
 /// for the present the caller then makes as it always does (false: the
@@ -2453,10 +2478,13 @@ fn streamline_frame(
     let stretch = size != window;
     // Only a single extra plane gives us an unambiguous opacity source.
     // Size it independently of the scene, even after a resize with FG off.
-    let ui = if let [plane] = over
-        && ui_enabled() && p.ui_refused != Some(count) && hudless.is_some()
-        && mask_supported(plane.1, format, panel)
-    {
+    let source = if ui_enabled() && p.ui_refused != Some(count) && hudless.is_some() {
+        ui_mask([over.first().map(|plane| plane.1), over.get(1).map(|plane| plane.1)], format, panel, p.ui_kept)
+    } else {
+        UiMask::Off
+    };
+    note_ui_mask(source, over.len(), panel);
+    let ui = if source != UiMask::Off {
         if p.ui_alpha.as_ref().is_some_and(|(size, _)| *size != window)
             && let Some((_, old)) = p.ui_alpha.take()
         {
@@ -2465,7 +2493,7 @@ fn streamline_frame(
         if p.ui_alpha.is_none() {
             p.ui_alpha = sl_target(window, DXGI_FORMAT_R8_UNORM).map(|mask| (window, mask));
         }
-        p.ui_alpha.as_ref().map(|(_, mask)| (plane, mask.clone()))
+        p.ui_alpha.as_ref().map(|(_, mask)| (over.first().filter(|_| source == UiMask::Plane), mask.clone()))
     } else {
         None
     };
@@ -2561,7 +2589,15 @@ fn streamline_frame(
                 }
             }
         }
-        if let Some(((plane, viewed), mask)) = &ui {
+        if let Some((None, mask)) = &ui {
+            unsafe {
+                list.ResourceBarrier(&[transition(mask, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                list.ClearRenderTargetView(host.rtv(0, Some(mask), None), &[0.0; 4], None);
+                list.ResourceBarrier(&[transition(mask, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+            }
+            masked = true;
+        }
+        if let Some((Some((plane, viewed)), mask)) = &ui {
             let (read, unread) = crate::barriers::bracket(plane, crate::barriers::ACCESS_SHADER_RESOURCE);
             // SAFETY: this list owns the mask transitions. Restore the title
             // plane for host::present, which composites it after tagging.
@@ -2607,6 +2643,9 @@ fn streamline_frame(
         );
     });
     work.bind_private(&p.fence, p.sent, ran);
+    if source == UiMask::Plane {
+        p.ui_kept = masked;
+    }
     let has_hudless = hudless.is_some();
     p.retire(Box::new((hudless, inputs.copies.clone())));
     // NR can release its output on the very next present. Its own fence
@@ -3194,6 +3233,23 @@ mod tests {
         assert!(!super::mask_supported(rgba, rgba, true));
         assert!(!super::mask_supported(hdr, rgba, false));
         assert!(!super::mask_supported(rgba, DXGI_FORMAT_UNKNOWN, false));
+    }
+
+    #[test]
+    fn the_ui_mask_stays_on_while_the_interface_plane_is_gone() {
+        use super::UiMask::{Empty, Off, Plane};
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let ui = Some(DXGI_FORMAT_R8G8B8A8_UNORM);
+        let back = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let mask = |planes, panel, kept| super::ui_mask(planes, back, panel, kept);
+        assert_eq!(mask([ui, None], false, false), Plane);
+        assert_eq!(mask([ui, None], false, true), Plane);
+        assert_eq!(mask([None, None], false, true), Empty);
+        assert_eq!(mask([None, None], false, false), Off);
+        assert_eq!(mask([None, None], true, true), Off);
+        assert_eq!(mask([ui, None], true, true), Off);
+        assert_eq!(mask([ui, ui], false, true), Off);
+        assert_eq!(mask([Some(back), None], false, true), Off);
     }
 
     #[test]
