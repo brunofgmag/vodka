@@ -1087,18 +1087,38 @@ fn sweep() {
     {
         return;
     }
-    crate::pipeline::save_lists_soon();
-    crate::drivercache::start();
-    crate::shadow::let_go_idle();
-    crate::rt::trim_live_tables();
-    crate::poolheap::trim_layouts();
-    crate::heaps::trim_idle_card_spare();
-    crate::ownedslab::sweep();
-    trim_idle_bind_spares();
     let finished = finished();
-    crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
+    let steps: [(&str, &dyn Fn()); 10] = [
+        ("pipeline lists", &|| crate::pipeline::save_lists_soon()),
+        ("driver cache", &|| crate::drivercache::start()),
+        ("idle shadows", &|| crate::shadow::let_go_idle()),
+        ("ray tracing tables", &|| crate::rt::trim_live_tables()),
+        ("pool layouts", &|| crate::poolheap::trim_layouts()),
+        ("card spares", &|| crate::heaps::trim_idle_card_spare()),
+        ("owned slabs", &|| crate::ownedslab::sweep()),
+        ("bind spares", &|| trim_idle_bind_spares()),
+        ("shadow uploads", &|| crate::shadow::trim_uploads(finished, now)),
+        ("heap uploads", &|| crate::heapfeed::trim_uploads(finished, now)),
+    ];
+    let took = steps.map(|(name, step)| {
+        let began = std::time::Instant::now();
+        step();
+        (name, began.elapsed())
+    });
+    let total: std::time::Duration = took.iter().map(|(_, time)| *time).sum();
+    if total >= SLOW_SWEEP
+        && let Some((slowest, time)) = took.into_iter().max_by_key(|(_, time)| *time)
+    {
+        tracing::warn!(
+            total_ms = format_args!("{:.1}", total.as_secs_f64() * 1e3),
+            slowest,
+            slowest_ms = format_args!("{:.1}", time.as_secs_f64() * 1e3),
+            "sweep: slow"
+        );
+    }
 }
+
+const SLOW_SWEEP: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Detach completed leases while the pool is locked. The native allocator
 /// reset and free-list insertion happen only after the lock is released.
@@ -2217,7 +2237,10 @@ pub(crate) const HITCH_REFLEX: usize = 6;
 pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
-static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub(crate) const HITCH_PLAN: usize = 10;
+pub(crate) const HITCH_SWEEP: usize = 11;
+pub(crate) const HITCH_VIEWS: usize = 12;
+static HITCH_US: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
@@ -13099,6 +13122,8 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
+        let planned = std::time::Instant::now();
+        note_hitch_us(HITCH_PLAN, (planned - locked).as_micros() as u64);
         tick();
         if crate::poolheap::reset_due() {
             // A frame count alone says nothing about GPU completion. Drain
@@ -13137,12 +13162,15 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        let swept = std::time::Instant::now();
+        note_hitch_us(HITCH_SWEEP, (swept - planned).as_micros() as u64);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
+        note_hitch_us(HITCH_VIEWS, swept.elapsed().as_micros() as u64);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
@@ -17634,6 +17662,9 @@ impl Meter {
                     dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
                     prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
                     pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
+                    plan_ms = format_args!("{:.1}", h_us[HITCH_PLAN] as f64 / 1e3),
+                    sweep_ms = format_args!("{:.1}", h_us[HITCH_SWEEP] as f64 / 1e3),
+                    views_ms = format_args!("{:.1}", h_us[HITCH_VIEWS] as f64 / 1e3),
                     gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
                     thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
                     reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
