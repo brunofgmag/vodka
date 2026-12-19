@@ -2855,30 +2855,65 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
     if hide == was {
         return;
     }
-    // SAFETY: only post a cursor refresh to our own foreground client area.
+    let Some(hwnd) = window_under_pointer() else {
+        PAD_CURSOR_HIDDEN.store(false, Relaxed);
+        return;
+    };
+    PAD_CURSOR_HIDDEN.store(hide, Relaxed);
+    if !refresh_cursor(hwnd) {
+        PAD_CURSOR_HIDDEN.store(false, Relaxed);
+    }
+}
+
+fn window_under_pointer() -> Option<HWND> {
     unsafe {
         let hwnd = wm::GetForegroundWindow();
         let mut pid = 0;
         wm::GetWindowThreadProcessId(hwnd, &mut pid);
         let mut point = POINT::default();
         let mut rect = RECT::default();
-        if pid != std::process::id()
-            || wm::GetCursorPos(&mut point) == 0
-            || wm::WindowFromPoint(point) != hwnd
-            || windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) == 0
-            || wm::GetClientRect(hwnd, &mut rect) == 0
-            || point.x < 0
-            || point.y < 0
-            || point.x >= rect.right
-            || point.y >= rect.bottom
+        let over = pid == std::process::id()
+            && wm::GetCursorPos(&mut point) != 0
+            && wm::WindowFromPoint(point) == hwnd
+            && windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) != 0
+            && wm::GetClientRect(hwnd, &mut rect) != 0
+            && (0..rect.right).contains(&point.x)
+            && (0..rect.bottom).contains(&point.y);
+        over.then_some(hwnd)
+    }
+}
+
+fn refresh_cursor(hwnd: HWND) -> bool {
+    unsafe { wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize) != 0 }
+}
+
+pub(super) fn set_menu_open(open: bool) {
+    if MENU_OPEN.swap(open, Release) && !open && !enabled()
+        && let Some(hwnd) = window_under_pointer()
+    {
+        refresh_cursor(hwnd);
+    }
+}
+
+fn idle_mouse_hides_cursor(lparam: isize, menu: bool, foreground: bool) -> bool {
+    (lparam & 0xFFFF) as u32 == wm::HTCLIENT && !menu && foreground
+}
+
+fn idle_mouse_message(hwnd: HWND, message: u32, lparam: isize) -> Option<isize> {
+    match message {
+        wm::WM_SETFOCUS => {
+            if let Some(hwnd) = window_under_pointer() {
+                refresh_cursor(hwnd);
+            }
+            None
+        }
+        wm::WM_SETCURSOR
+            if idle_mouse_hides_cursor(lparam, menu_open(), unsafe { wm::GetForegroundWindow() } == hwnd) =>
         {
-            PAD_CURSOR_HIDDEN.store(false, Relaxed);
-            return;
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            Some(1)
         }
-        PAD_CURSOR_HIDDEN.store(hide, Relaxed);
-        if wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize) == 0 {
-            PAD_CURSOR_HIDDEN.store(false, Relaxed);
-        }
+        _ => None,
     }
 }
 
@@ -2905,7 +2940,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
     }
     if !enabled() {
-        return None;
+        return idle_mouse_message(hwnd, message, lparam);
     }
     if focus_click(message, wparam, lparam) {
         return None;
@@ -4837,6 +4872,17 @@ mod tests {
         assert_ne!(ignored_buttons() & (1 << 2), 0);
         assert!(focus_click(wm::WM_RBUTTONUP, 0, 0));
         assert_eq!(ignored_buttons() & (1 << 2), 0);
+    }
+
+    #[test]
+    fn an_idle_mouse_hides_the_cursor_over_the_game_but_not_over_f10_or_another_window() {
+        let client = wm::HTCLIENT as isize;
+        let moved = client | ((wm::WM_MOUSEMOVE as isize) << 16);
+        assert!(idle_mouse_hides_cursor(client, false, true));
+        assert!(idle_mouse_hides_cursor(moved, false, true));
+        assert!(!idle_mouse_hides_cursor(moved, true, true));
+        assert!(!idle_mouse_hides_cursor(moved, false, false));
+        assert!(!idle_mouse_hides_cursor(wm::HTCAPTION as isize, false, true));
     }
 
     #[test]

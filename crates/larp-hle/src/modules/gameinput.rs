@@ -719,7 +719,7 @@ fn menu_input(
         pad.buttons &= !(VIEW | MENU);
     }
     mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
-    mnk::MENU_OPEN.store(taken, Ordering::Release);
+    mnk::set_menu_open(taken);
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     let holding = larp_gpu::pipeline::holding_input();
     larp_gpu::framewarp::set_menu_locked(taken || holding);
