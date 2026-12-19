@@ -1324,13 +1324,18 @@ fn wait_for(resource: usize, handle: u64) {
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
+    let began = std::time::Instant::now();
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
     let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    let copies = stated.len();
     for resource in stated {
         crate::resource::host_copy_stated(resource as This);
     }
+    let copied = began.elapsed();
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    let textures = made.len();
+    let mut slots = 0usize;
     for resource in made {
         let handles = WAITING
             .lock()
@@ -1351,10 +1356,24 @@ pub(crate) fn make_waiting() {
             };
             if same && let Some(Some(host)) = heap.host.get() {
                 host.mirror(index, handle, true);
+                slots += 1;
             }
         }
     }
+    let total = began.elapsed();
+    if total >= SLOW_VIEWS {
+        tracing::warn!(
+            total_ms = format_args!("{:.1}", total.as_secs_f64() * 1e3),
+            copies,
+            copies_ms = format_args!("{:.1}", copied.as_secs_f64() * 1e3),
+            textures,
+            slots,
+            "waiting views: slow"
+        );
+    }
 }
+
+const SLOW_VIEWS: std::time::Duration = std::time::Duration::from_millis(8);
 
 fn record(handle: u64, view: View) {
     if write_record(handle, view) {

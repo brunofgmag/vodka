@@ -13,10 +13,11 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -87,6 +88,44 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    static TIMED: RefCell<Option<Stages>> = const { RefCell::new(None) };
+}
+
+const PLACES: usize = Place::FrameWait as usize + 1;
+const SLOW_STAGE: Duration = Duration::from_millis(20);
+
+struct Stages {
+    place: Place,
+    since: Instant,
+    took: [Duration; PLACES],
+    slowest: Place,
+}
+
+impl Stages {
+    fn begin(now: Instant) -> Stages {
+        Stages { place: Place::Lock, since: now, took: [Duration::ZERO; PLACES], slowest: Place::Lock }
+    }
+
+    fn next(&mut self, place: Place, now: Instant) {
+        self.took[self.place as usize] += now.saturating_duration_since(self.since);
+        if self.took[self.place as usize] > self.took[self.slowest as usize] {
+            self.slowest = self.place;
+        }
+        self.place = place;
+        self.since = now;
+    }
+
+    fn slow(mut self, now: Instant) -> Option<(Place, Duration)> {
+        self.next(self.place, now);
+        let took = self.took[self.slowest as usize];
+        (took >= SLOW_STAGE).then_some((self.slowest, took))
+    }
+}
+
+fn say_slow(stages: Option<Stages>) {
+    if let Some((stage, took)) = stages.and_then(|stages| stages.slow(Instant::now())) {
+        tracing::warn!(?stage, ms = format_args!("{:.1}", took.as_secs_f64() * 1e3), "submission: slow stage");
+    }
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +168,35 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    timed: Option<Option<Stages>>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed: None }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = Some(TIMED.replace(Some(Stages::begin(Instant::now()))));
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if let Some(outer) = self.timed.take() {
+            say_slow(TIMED.replace(outer));
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +211,11 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    TIMED.with_borrow_mut(|timed| {
+        if let Some(stages) = timed {
+            stages.next(place, Instant::now());
+        }
+    });
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +241,29 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_slowest_stage_adds_up_its_visits() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut stages = Stages::begin(start);
+        stages.next(Place::Steps, at(1));
+        stages.next(Place::Preludes, at(13));
+        stages.next(Place::Steps, at(28));
+        stages.next(Place::Execute, at(40));
+        assert_eq!(stages.slow(at(42)), Some((Place::Steps, Duration::from_millis(24))));
+    }
+
+    #[test]
+    fn a_quick_submission_names_no_stage() {
+        let start = Instant::now();
+        let mut stages = Stages::begin(start);
+        stages.next(Place::Steps, start + Duration::from_millis(1));
+        assert_eq!(stages.slow(start + Duration::from_millis(20)), None);
+    }
 }
