@@ -19,6 +19,10 @@ pub struct Hardware {
     pub arch: String,
     pub vendor_id: Option<u32>,
     pub vram_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_height: Option<u32>,
     pub logical_cores: usize,
     pub os: String,
     pub driver: Option<String>,
@@ -26,6 +30,45 @@ pub struct Hardware {
     pub driver_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) additional_adapters: Vec<AdditionalAdapter>,
+}
+
+// Keep the ordering policy in sync with outputSize in controls.ts.
+pub(crate) fn default_resolution(console: &str, display: Option<(u32, u32)>) -> &'static str {
+    let x = console == "series-x";
+    let Some((width, height)) = display else {
+        return if x { "3840x2160" } else { "1920x1080" };
+    };
+    let cap = if x { 3840 * 2400 } else { 2560 * 1440 };
+    crate::settings::SETTINGS
+        .iter()
+        .find(|def| def.key == "resolution")
+        .unwrap()
+        .choices
+        .iter()
+        .filter_map(|choice| {
+            let (w, h) = choice.text.split_once('x')?;
+            let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+            let same_aspect = u64::from(w) * u64::from(height) == u64::from(h) * u64::from(width);
+            (w <= width && h <= height && w * h <= cap).then_some(((same_aspect, w * h), choice.text))
+        })
+        .max_by_key(|&(rank, _)| rank)
+        .map_or("1280x720", |(_, size)| size)
+}
+
+#[test]
+fn auto_resolution_respects_display_aspect_and_console_budget() {
+    for (display, s, x) in [
+        (None, "1920x1080", "3840x2160"),
+        (Some((3840, 2400)), "1920x1200", "3840x2400"),
+        (Some((3840, 2160)), "2560x1440", "3840x2160"),
+        (Some((3440, 1440)), "2560x1440", "3440x1440"),
+        (Some((2880, 1800)), "1920x1200", "2560x1600"),
+        (Some((1366, 768)), "1280x720", "1280x720"),
+        (Some((1024, 600)), "1280x720", "1280x720"),
+    ] {
+        assert_eq!(default_resolution("series-s", display), s);
+        assert_eq!(default_resolution("series-x", display), x);
+    }
 }
 
 pub(crate) fn architecture(name: Option<&str>) -> String {
@@ -156,6 +199,8 @@ mod tests {
                 gpu: name.map(str::to_owned),
                 vendor_id: vendor,
                 vram_bytes: None,
+                display_width: None,
+                display_height: None,
                 logical_cores: 8,
                 os: "Windows".into(),
                 driver: None,

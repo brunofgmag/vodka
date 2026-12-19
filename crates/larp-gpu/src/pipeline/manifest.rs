@@ -60,6 +60,13 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // The view-age switch (`texevents`): whether a streamed texture's view
+    // is made ahead and its slot held, or the young ones only counted. It
+    // is read at record time and reaches no pipeline's description, so an
+    // A/B of it keeps the manifest.
+    "LARP_VIEW_AGE",
+    // These waits affect command recording only, never the pipeline description.
+    "LARP_RTAS_COPY_BARRIER",
     // Profile, game and cache folders do not change pipeline descriptions
     // (`Parts::dir` already hashes the canonical blobs folder).
     "LARP_DATA_DIR",
@@ -81,6 +88,34 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEXTURE_AT_CACHE",
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_CARD_HEAP_MB",
+    "LARP_GEOMETRY_CHUNK_MB",
+    "LARP_GEOMETRY_FULLEST_FIRST",
+    "LARP_FED_DIRECT",
+    "LARP_RT_TRANSIENT_POOL",
+    "LARP_RT_COMPACT_SEGREGATE",
+    "LARP_RT_SCOPED_BARRIERS",
+    "LARP_RT_PREBUILD_MEMO",
+    "LARP_INDIRECT_ADAPTIVE_SPLIT",
+    "LARP_TEXTURE_ASYNC_UPLOAD",
+    "LARP_CARD_PRELUDE",
+    "LARP_SAFECOPY_SSE2_CUTOFF",
+    "LARP_DSTORAGE_STARVATION_GUARD",
+    "LARP_OPUS_AVX2_SILK",
+    "LARP_HOT_FLAGS_CACHE",
+    "LARP_THIN_BOOST_CAP_STREAMING",
+    "LARP_THIN_STEAL_SMALLEST",
+    "LARP_THIN_PREFIX_FLUSH",
+    "LARP_STAGE_QUICK_META",
+    "LARP_COPY_SIMPLE_FAST_WRITE",
+    "LARP_COMPACT_TRANSIENT_CACHE",
+    "LARP_SWAP_BUFFERS",
+    "LARP_BUFFER_SEQ_ISOLATE",
+    "LARP_POOL_PACK",
+    "LARP_UHD_PACK",
+    "LARP_PLACED_UNMAP_EVICT",
+    "LARP_EVIDENCE_TELEMETRY",
+    "LARP_EVIDENCE_INVENTORY",
+    "LARP_EVIDENCE_TEST_SOURCE_FALLBACK",
     "LARP_TEX_BLOCK_MB",
     "LARP_RECORD_PRIORITY",
     "LARP_TITLE_PRIORITY_MAX",
@@ -96,6 +131,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_THIN_EARLY_PRIORITY",
     "LARP_THIN_LARGEST_FIRST",
     "LARP_THIN_STREAM_YIELD",
+    "LARP_SL_REFLEX_LIMIT",
+    "LARP_SL_REFLEX_MARKERS_OPT",
+    "LARP_SL_REFLEX_SLEEP",
+    "LARP_D3D12_BG_MODE",
+    "LARP_REFLEX_WITH_XEFG",
+    "LARP_REFLEX_CPU_SLEEP",
     "LARP_THIN_TRACE_MS",
     "LARP_PSO_BIND_TRACE_US",
     "LARP_PSO_PREBIND",
@@ -126,6 +167,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RR_TRANSLATION",
     "LARP_RR_HIT",
     "LARP_RR_LOBE",
+    "LARP_PREPARE_FORCE_PIPELINES",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
@@ -174,6 +216,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SUBMIT_AHEAD",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
+    "LARP_WEATHER",
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
     "LARP_EXIT_GAME",
@@ -194,6 +237,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_UPSCALER_SCALE",
     "LARP_SHARPENER",
     "LARP_SHARPENING",
+    "LARP_SHARPEN_RCAS_TILE",
     "LARP_RR",
     "LARP_REFLEX",
     "LARP_FRAME_GENERATION",
@@ -214,6 +258,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TITLE_DENOISERS",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
+    "LARP_FRAME_CATCH_UP",
+    "LARP_FLIP_REBASE",
+    "LARP_PRESENT_MAX_INFLIGHT",
     "LARP_MEM_LOG",
     "LARP_INSTANCE_LIST_GUARD",
     "LARP_RECORD_POOL",
@@ -330,7 +377,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LIGHTING_BOOST",
     "LARP_LIGHTING_PROF",
     "LARP_P11_SPLIT",
-    "LARP_P11_SCENE_UAV",
     "LARP_RT_PHASE_BOOST",
     "LARP_LOCAL_SHADOW_ISOLATION",
     "LARP_RT_COMPACT_PREBUILT",
@@ -458,6 +504,9 @@ pub(crate) fn load() {
     if MANIFEST.set(loaded).is_err() {
         return;
     }
+    if super::evidence::session().is_some() && found == "current" {
+        let _ = ORIGINAL_ENTRIES.set(count);
+    }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
         tracing::info!(
@@ -467,6 +516,9 @@ pub(crate) fn load() {
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
+        if mode == Mode::On {
+            super::make::warm_manifest_loaded();
+        }
     } else {
         tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -519,6 +571,14 @@ fn active() -> Option<&'static Loaded> {
     MANIFEST.get().filter(|loaded| {
         loaded.generation == larp_shader::emit::settings_generation() && crate::shader_cache::warm_index_allowed()
     })
+}
+
+// Never count entries built or published during this run as warm reuse.
+static ORIGINAL_ENTRIES: OnceLock<usize> = OnceLock::new();
+
+pub(super) fn original_entries() -> Option<usize> {
+    active()?;
+    ORIGINAL_ENTRIES.get().copied()
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -1027,7 +1087,17 @@ mod tests {
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
             "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
+            "LARP_GEOMETRY_CHUNK_MB", "LARP_GEOMETRY_FULLEST_FIRST",
+            "LARP_FED_DIRECT", "LARP_RT_TRANSIENT_POOL",
+            "LARP_RT_COMPACT_SEGREGATE", "LARP_RT_SCOPED_BARRIERS",
+            "LARP_RT_PREBUILD_MEMO", "LARP_INDIRECT_ADAPTIVE_SPLIT",
+            "LARP_TEXTURE_ASYNC_UPLOAD", "LARP_CARD_PRELUDE",
+            "LARP_SAFECOPY_SSE2_CUTOFF", "LARP_DSTORAGE_STARVATION_GUARD", "LARP_OPUS_AVX2_SILK", "LARP_HOT_FLAGS_CACHE",
+            "LARP_THIN_BOOST_CAP_STREAMING", "LARP_THIN_STEAL_SMALLEST", "LARP_THIN_PREFIX_FLUSH",
+            "LARP_STAGE_QUICK_META", "LARP_COPY_SIMPLE_FAST_WRITE", "LARP_COMPACT_TRANSIENT_CACHE",
+            "LARP_EVIDENCE_TELEMETRY", "LARP_EVIDENCE_INVENTORY", "LARP_EVIDENCE_TEST_SOURCE_FALLBACK",
             "LARP_CARD_HEAP_MB", "LARP_TEX_BLOCK_MB", "LARP_COMPACT_TIMING", "LARP_COMPACT_TEXTURES",
+            "LARP_PREPARE_FORCE_PIPELINES", "LARP_WEATHER",
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
@@ -1091,6 +1161,7 @@ mod tests {
             "LARP_DATA_DIR", "LARP_GAME_DIR", "LARP_CACHE_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
             "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
             "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
+            "LARP_POOL_PACK", "LARP_UHD_PACK", "LARP_SWAP_BUFFERS", "LARP_BUFFER_SEQ_ISOLATE", "LARP_PLACED_UNMAP_EVICT",
             "LARP_THIN_STREAM_YIELD", "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",
@@ -1098,8 +1169,10 @@ mod tests {
             "LARP_REPLAY_CAPTURE", "LARP_REPLAY_AFTER", "LARP_REPLAY_LIVE", "LARP_REPLAY_UNPACED",
             "LARP_TABLE_REPLAY_CAPTURE", "LARP_TABLE_REPLAY_AFTER",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
-            "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
+            "LARP_FRAME_RATE", "LARP_FRAME_CATCH_UP", "LARP_FLIP_REBASE", "LARP_PRESENT_MAX_INFLIGHT",
+            "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
+            "LARP_SHARPENING", "LARP_SHARPENER", "LARP_SHARPEN_RCAS_TILE",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS", "LARP_PSO_FIRST_BIND_LOCK",
             "LARP_KIND_LOOKUP_GUARD",
@@ -1118,13 +1191,15 @@ mod tests {
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
             "LARP_LOCAL_SHADOW_ISOLATION",
-            "LARP_XMEM_SMALL_ARENA", "LARP_RESIDENCY_PRIORITY", "LARP_FRAME_GENERATION_UI", "LARP_P11_SCENE_UAV",
+            "LARP_XMEM_SMALL_ARENA", "LARP_RESIDENCY_PRIORITY", "LARP_FRAME_GENERATION_UI",
             "LARP_DS_SPEAKER", "LARP_DS_SPEAKER_GAIN_DB", "LARP_DS_POLICE_RADIO", "LARP_DS_FULL_POWER",
             "LARP_HAPTICS_PS5_LAYERS", "LARP_HAPTICS_LEVEL_DB", "LARP_HAPTICS_RUMBLE_MIX", "LARP_DS_RUMBLE_V2",
             "LARP_DS_BT_HAPTICS", "LARP_DS_BT_MIN_RATE", "LARP_DS_BT_GAIN_DB", "LARP_DS_BT_SHORT", "LARP_TREE_FIX", "LARP_TITLE_DENOISERS",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
             "LARP_RR_PRESET", "LARP_RR_CAMERA", "LARP_RR_TRANSLATION", "LARP_RR_HIT", "LARP_RR_LOBE",
+            "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
+            "LARP_D3D12_BG_MODE", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1146,12 +1221,12 @@ mod tests {
     }
 
     #[test]
-    fn runtime_guards_and_splits_preserve_blob_and_manifest_identity() {
+    fn runtime_switches_preserve_blob_and_manifest_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
             "LARP_INSTANCE_LIST_GUARD", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
-            "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT",
+            "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP",
         ] {
             for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));
@@ -1205,8 +1280,33 @@ mod tests {
     }
 
     #[test]
+    fn view_age_and_rtas_copy_barrier_preserve_the_warm_manifest() {
+        for name in ["LARP_VIEW_AGE", "LARP_RTAS_COPY_BARRIER"] {
+            assert!(RUNTIME_ONLY.contains(&name));
+            assert!(!affects_blobs(OsStr::new(name)));
+        }
+    }
+
+    #[test]
+    fn worker_counts_preserve_the_warm_manifest() {
+        // A warm start adds workers unless one of the first three asks for a
+        // count. Asking must not itself make the next start a cold one.
+        for name in [
+            "LARP_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
+            "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PIPELINE_RECOVERY",
+        ] {
+            assert!(!affects_blobs(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        let inputs = larp_shader::SWITCHES
+            .iter()
+            .chain(larp_shader::emit::key::LATER_SWITCHES)
+            .copied()
+            .filter(|&name| name != "LARP_AMD_FAST_FP")
+            .chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");

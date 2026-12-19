@@ -129,11 +129,45 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
+    resolve_upscaler(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+/// The backend Auto would use with the runtimes already prepared for this run.
+pub fn default_upscaler() -> u32 {
+    evidence_upscaler(None, false)
+}
+
+fn resolve_upscaler(requested: u32, available: impl Fn(u32) -> bool) -> u32 {
+    match requested {
+        DEFAULT => [DLSS, FSR].into_iter().find(|&u| available(u)).unwrap_or(OWN),
+        u if available(u) => u,
         _ => OWN,
     }
+}
+
+#[test]
+fn evidence_resolves_auto_and_explicit_backends_like_play() {
+    assert_eq!(resolve_upscaler(DEFAULT, |_| true), DLSS);
+    assert_eq!(resolve_upscaler(DEFAULT, |u| u == FSR), FSR);
+    assert_eq!(resolve_upscaler(DEFAULT, |u| u == XESS), OWN);
+    assert_eq!(resolve_upscaler(DLSS, |u| u == FSR), OWN);
+    assert_eq!(resolve_upscaler(XESS, |u| u == XESS), XESS);
+    assert_eq!(resolve_upscaler(OWN, |_| true), OWN);
+}
+
+// Play has already probed the runtimes. Full only needs to probe the
+// requested candidates, once, after offline preparation has finished.
+pub(crate) fn evidence_upscaler(requested: Option<u32>, offline: bool) -> u32 {
+    if !wanted() || NOT_USED.get().is_some() {
+        return OWN;
+    }
+    resolve_upscaler(requested.unwrap_or(DEFAULT), |u| {
+        ready(u) || (offline && match u {
+            DLSS => prepare().is_ok(),
+            FSR => crate::fsr::prepare().is_ok(),
+            _ => false,
+        })
+    })
 }
 
 /// The settled output, only after the host has enlarged the write-combined
@@ -294,14 +328,14 @@ pub fn status() -> String {
                 String::new()
             };
             match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
-                DLSS => said.push(format!("DLSS answers{sizes}.")),
+                DLSS => said.push(format!("DLSS is active{sizes}.")),
                 FSR => said.push(crate::fsr::version().map_or_else(
-                    || format!("FSR answers{sizes}."),
-                    |v| format!("FSR {v} answers{sizes}."),
+                    || format!("FSR is active{sizes}."),
+                    |v| format!("FSR {v} is active{sizes}."),
                 )),
                 XESS => said.push(crate::xess::version().map_or_else(
-                    || format!("XeSS answers{sizes}."),
-                    |v| format!("XeSS {v} answers{sizes}."),
+                    || format!("XeSS is active{sizes}."),
+                    |v| format!("XeSS {v} is active{sizes}."),
                 )),
                 _ => {}
             }
@@ -2840,6 +2874,20 @@ mod tests {
         assert!(!allowed(SrBackoff::Released(start), 14_999, 9 * gb));
         assert!(allowed(SrBackoff::Released(start), 15_000, 9 * gb));
         assert!(!allowed(SrBackoff::Released(start), 15_000, 9 * gb + 1));
+    }
+
+    #[test]
+    fn real_sr_fallback_still_disarms_auto_release_and_respects_explicit_keep() {
+        let released = Instant::now();
+        let mut backoff = Mutex::new(SrBackoff::Released(released));
+        let now = released + Duration::from_millis(14_999);
+        assert!(!super::should_prewarm_sr(11 << 30, 9 << 30, now, &backoff));
+        // A successful real SR request still reports creation directly.
+        backoff.get_mut().unwrap().created(now);
+        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Disabled));
+        for keep in [true, false] {
+            assert_eq!(SrIdle::default().after_rr(1, Some(keep), now, &backoff, || unreachable!()), !keep);
+        }
     }
 
     #[test]

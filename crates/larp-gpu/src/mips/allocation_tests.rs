@@ -433,6 +433,28 @@ fn completion_masks_count_each_requested_piece_once() {
 }
 
 #[test]
+fn recovery_waits_for_every_slice_even_beyond_64() {
+    let mut r = texture_array();
+    const SLICES: u32 = 2048;
+    r.key[7] = (7 << 16) | SLICES;
+    fresh(&mut r, (0, 1));
+    let c = &mut r.changes[0];
+    c.done.clear();
+    let new = (0, 2);
+    record_pieces(c, new, SLICES, vec![(0, u32::MAX), (16, 0), (u32::MAX, 0)]);
+    assert!(c.done.is_empty());
+    let pieces = (0..SLICES).rev().flat_map(|s| [(0, s), (1, s), (0, s)]);
+    record_pieces(c, new, SLICES, pieces.filter(|&p| p != (1, 64)).collect());
+    assert_eq!(c.done.len(), SLICES as usize);
+    assert_eq!(c.new, (0, 1));
+    assert_eq!(missing_pieces(c.shape.as_ref().unwrap(), new, &c.done), 1);
+    record_pieces(c, new, SLICES, vec![(1, 64)]);
+    assert_eq!(c.new, new);
+    assert_eq!(missing_pieces(c.shape.as_ref().unwrap(), new, &c.done), 0);
+    assert_eq!(missing_in_range(&c.done, (0, u32::MAX), SLICES), (u32::MAX as usize - 2) * SLICES as usize);
+}
+
+#[test]
 fn partial_array_does_not_reserve_an_allocation_before_rejection() {
     let mut store = Store::default();
     let mut r = texture_array();

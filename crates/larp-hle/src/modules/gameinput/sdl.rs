@@ -314,6 +314,10 @@ impl Source for Sdl {
         host::keys()
     }
 
+    fn focused(&self) -> bool {
+        host::focused()
+    }
+
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();

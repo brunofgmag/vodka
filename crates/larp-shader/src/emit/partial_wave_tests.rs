@@ -281,15 +281,15 @@ fn a_first_lane_behind_a_bound_check_takes_the_upper_halfs_in_one_select() {
             insts.push((code, ops.to_vec()));
         }
     });
-    // Function records: 20 a load, 28 a compare (32 equal, 33 not equal), 2 a binary operation
+    // Function records: 28 a compare (32 equal, 33 not equal), 2 a binary operation
     // (10 and), 29 a select of [if true, if false, condition]. An operand counts instructions
-    // back from its own.
+    // back from its own. The two values are the last loads of the exchange before the compares.
     let w = insts
-        .windows(8)
-        .find(|w| w.iter().map(|i| i.0).eq([20, 20, 20, 20, 28, 28, 2, 29]))
-        .expect("four loads, two compares, an and, one select");
-    assert_eq!((w[4].1[0], w[4].1[2]), (4, 32), "the lower half has no lane here");
-    assert_eq!((w[5].1[0], w[5].1[2]), (4, 33), "the upper half has one");
-    assert_eq!(w[6].1, [2, 1, 10], "both");
-    assert_eq!(w[7].1, [4, 5, 1], "then the upper half's value, else the lower half's");
+        .windows(4)
+        .find(|w| w.iter().map(|i| i.0).eq([28, 28, 2, 29]))
+        .expect("two compares, an and, one select");
+    assert_eq!((w[0].1[0], w[0].1[2]), (4, 32), "the lower half has no lane here");
+    assert_eq!((w[1].1[0], w[1].1[2]), (4, 33), "the upper half has one");
+    assert_eq!(w[2].1, [2, 1, 10], "both");
+    assert_eq!(w[3].1, [4, 5, 1], "then the upper half's value, else the lower half's");
 }

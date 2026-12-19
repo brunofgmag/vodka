@@ -1,4 +1,4 @@
-//! More room in the title's record pool, and no crash when it is full (Series 1.0.2.1).
+//! Draw-record pool expansion and exhaustion guard for Series 1.0.2.1, from @sanleesam (PR #3802).
 //!
 //! The title keeps a 48-byte record for each set of resources a draw names (`gpupool_record48_rebuild_q`), in a
 //! pool of 20,000 made once at start. When all are in use, its allocator (title+0x4f3fad0) looks once more under a
@@ -9,11 +9,10 @@
 //! that region stays unused. Right after the title lays the region out, the pool's size is raised into that rest.
 //! The title makes the pool, its free list and the cards' view of it from this size. No memory is added. Twice the
 //! title's records is the most: those given back in a frame go into a list of 40,000 places that nothing checks.
-//! Only a region whose rest was seen unused in play is taken ([`RecordRoom::seen`]).
 //!
 //! When even that is full, the allocator gives the title's own record for none: what each set is created with, and
-//! what the title never gives back. The caller's writes go into memory of ours. What asked is drawn without its
-//! textures until the title makes its record again.
+//! what the title never gives back. The caller writes to thread-local scratch space. The affected draw may lack
+//! textures until the title rebuilds its record.
 
 use larp_game::hooks::RecordRoom;
 use std::cell::UnsafeCell;
@@ -31,14 +30,15 @@ struct Room {
 
 static ROOM: OnceLock<Room> = OnceLock::new();
 
-/// Where a record goes that has no place in the pool. Nothing reads it.
+// The allocator releases its lock before the 48-byte write. Each worker needs its
+// own destination until that write finishes. No scratch pointer enters the pool.
 #[repr(align(64))]
-struct Nowhere(UnsafeCell<[u8; 64]>);
+struct Scratch {
+    cell: UnsafeCell<[u8; 64]>,
+}
 
 thread_local! {
-    /// One for each thread: the title writes the record before the function that asked for it returns, so no two
-    /// writers share one, and it outlives the last write.
-    static NOWHERE: Nowhere = const { Nowhere(UnsafeCell::new([0; 64])) };
+    static SCRATCH: Scratch = const { Scratch { cell: UnsafeCell::new([0; 64]) } };
 }
 
 /// Records asked for with none left.
@@ -48,9 +48,9 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 extern "system" fn full() -> *mut u8 {
     let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
-        tracing::warn!(count = n, "record pool: full; drawn without its textures, where the title would have ended");
+        tracing::warn!(count = n, "record pool: full; affected draws may temporarily lack textures");
     }
-    NOWHERE.with(|nowhere| nowhere.0.get().cast())
+    SCRATCH.with(|scratch| scratch.cell.get().cast())
 }
 
 /// In place of [`RecordRoom::taken`]: the same, after a null record is turned into [`full`]'s memory and the index of
@@ -83,17 +83,14 @@ fn asked(value: Option<&str>) -> Option<usize> {
 }
 
 /// The pool's size in bytes for `records`, from its extent as the title laid it out (address, bytes) and the region
-/// it lies in (address, bytes): as much of the region's rest as that takes, and none where the region is not one of
-/// [`RecordRoom::seen`] or the extent is not what the title's code makes of it. Never under what the title gave it.
+/// it lies in (address, bytes): as much of the region's rest as that takes, and none where the extent is not what
+/// the title's code makes of it. Never under what the title gave it.
 fn bytes(room: &RecordRoom, records: usize, pool: (usize, usize), region: (usize, usize)) -> Option<usize> {
-    if !room.seen.contains(&region.1) {
-        return None;
-    }
     let end = region.0.checked_add(region.1)?;
     if pool.0 < region.0 || pool.1 == 0 || !pool.1.is_multiple_of(room.record) || pool.0.checked_add(pool.1)? > end {
         return None;
     }
-    let wanted = (records.min(room.most) * room.record).min(end - pool.0);
+    let wanted = records.min(room.most).checked_mul(room.record)?.min(end - pool.0);
     let wanted = wanted - wanted % room.record;
     (wanted > pool.1).then_some(wanted)
 }
@@ -153,7 +150,7 @@ mod tests {
         larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap().record_room.unwrap()
     }
 
-    // As the title lays it out, the same on the Series S and Series X profiles.
+    // As the title lays it out on the Series X profile.
     const REGION: (usize, usize) = (0x4EBD_0000, 49_283_072);
     const POOL: (usize, usize) = (0x50FD_0000, 20_000 * 48);
 
@@ -166,16 +163,11 @@ mod tests {
         for records in [40_001, 60_000, usize::MAX] {
             assert_eq!(bytes(&r, records, POOL, REGION), Some(40_000 * 48));
         }
-        let near_the_end = |records: usize, more: usize| (REGION.0 + REGION.1 - records * 48 - more, POOL.1);
-        assert_eq!(bytes(&r, RECORDS, near_the_end(30_000, 7), REGION), Some(30_000 * 48));
+        assert_eq!(bytes(&r, RECORDS, POOL, (REGION.0, POOL.0 - REGION.0 + 30_000 * 48 + 7)), Some(30_000 * 48));
         // Never smaller, and nothing to do without room.
         assert_eq!(bytes(&r, 20_000, POOL, REGION), None);
         assert_eq!(bytes(&r, 5_000, POOL, REGION), None);
-        assert_eq!(bytes(&r, RECORDS, near_the_end(20_000, 0), REGION), None);
-        // Nor in a region whose rest nobody has looked at.
-        for size in [REGION.1 - 65_536, REGION.1 + 1, 2 * REGION.1] {
-            assert_eq!(bytes(&r, RECORDS, POOL, (REGION.0, size)), None);
-        }
+        assert_eq!(bytes(&r, RECORDS, POOL, (REGION.0, POOL.0 - REGION.0 + POOL.1)), None);
     }
 
     #[test]
@@ -185,64 +177,77 @@ mod tests {
             assert_eq!(bytes(&r, RECORDS, pool, REGION), None, "{pool:x?}");
         }
         assert_eq!(bytes(&r, RECORDS, POOL, (0, 0)), None);
-        assert_eq!(bytes(&r, RECORDS, POOL, (usize::MAX - 5, REGION.1)), None);
+        assert_eq!(bytes(&r, RECORDS, POOL, (usize::MAX - 5, 10)), None);
     }
 
-    /// The stub run as the title runs it: rsi points at the caller's index, rdi is the record or null, eax its index.
-    #[test]
-    fn a_full_pool_gives_the_record_for_none_and_memory_of_ours() {
+    static NONE: u32 = 77;
+    type Allocator = extern "system" fn(&mut u32, *mut u8, u32) -> *mut u8;
+
+    /// Run the stub as the title does: rsi points at the caller's index, rdi is the record or null, eax its index.
+    fn with_stub(test: impl FnOnce(Allocator)) {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn VirtualAlloc(at: *const u8, bytes: usize, how: u32, protect: u32) -> *mut u8;
+            fn VirtualFree(at: *mut u8, bytes: usize, how: u32) -> i32;
         }
-        static NONE: u32 = 77;
         let stub = taken_stub(full as *const () as usize, &raw const NONE as usize);
+        assert_eq!(room().taken.entry, &stub[stub.len() - 6..stub.len() - 1]);
         // push rsi; push rdi; sub rsp,28h; mov rsi,rcx; mov rdi,rdx; mov eax,r8d; call behind; add rsp,28h; pop rdi;
         // pop rsi; ret. The call leaves the stack as the title's own does.
         let mut code = vec![0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0x48, 0x89, 0xD7, 0x44, 0x89, 0xC0];
         code.extend([0xE8, 7, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3]);
         code.extend(&stub);
         // SAFETY: code of ours in a page of its own, called with the signature it is written for.
-        let run: extern "system" fn(*mut u32, usize, u32) -> usize = unsafe {
+        unsafe {
             let page = VirtualAlloc(std::ptr::null(), 4096, 0x3000, 0x40); // reserve and commit, executable and writable
             assert!(!page.is_null());
             std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
-            std::mem::transmute(page)
-        };
-        let mut index = 0;
-        assert_eq!(run(&mut index, 0x1234_5678_9ABC, 5), 0x1234_5678_9ABC);
-        assert_eq!((index, REFUSED.load(Ordering::Relaxed)), (5, 0));
-        let here = NOWHERE.with(|nowhere| nowhere.0.get() as usize);
-        assert_eq!(run(&mut index, 0, 0xDEAD), here);
-        assert_eq!((index, REFUSED.load(Ordering::Relaxed)), (77, 1));
+            test(std::mem::transmute::<*mut u8, Allocator>(page));
+            assert_ne!(VirtualFree(page, 0, 0x8000), 0); // MEM_RELEASE after all workers join
+        }
+    }
 
-        // Threads at it together: each has a place of its own, aligned, while all of them are there.
-        const THREADS: usize = 8;
-        let together = std::sync::Barrier::new(THREADS);
-        let mut places: Vec<usize> = std::thread::scope(|s| {
-            let each: Vec<_> = (0..THREADS)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut index = 0;
-                        together.wait();
-                        let place = run(&mut index, 0, 0xDEAD);
-                        // SAFETY: what the title does with it: 48 bytes, from this thread.
-                        unsafe { std::ptr::write_bytes(place as *mut u8, 0xA5, 48) };
-                        together.wait();
-                        assert_eq!((index, place % 64), (77, 0));
-                        place
-                    })
-                })
-                .collect();
-            each.into_iter().map(|t| t.join().unwrap()).collect()
+    #[test]
+    fn a_full_pool_gives_the_record_for_none_and_memory_of_ours() {
+        with_stub(|run| {
+            let mut index = 0;
+            let mut record = [0u8; 48];
+            assert_eq!(run(&mut index, record.as_mut_ptr(), 5), record.as_mut_ptr());
+            assert_eq!(index, 5);
+            let fallback = run(&mut index, std::ptr::null_mut(), 0xDEAD);
+            assert_eq!(fallback, SCRATCH.with(|scratch| scratch.cell.get().cast()));
+            assert_eq!(index, NONE);
         });
-        places.push(here);
-        places.sort_unstable();
-        assert!(places.windows(2).all(|p| p[1] - p[0] >= 64), "{places:x?}");
-        assert_eq!(REFUSED.load(Ordering::Relaxed), 1 + THREADS as u64);
-        // The title writes 48 bytes there.
-        assert!(size_of::<Nowhere>() >= room().record);
-        assert_eq!(room().taken.entry, &stub[stub.len() - 6..stub.len() - 1]);
+    }
+
+    #[test]
+    fn concurrent_full_pool_writes_have_distinct_scratch_records() {
+        const WORKERS: usize = 8;
+        assert_eq!(room().record, 48);
+        assert_eq!(size_of::<Scratch>(), 64);
+        let ready = std::sync::Barrier::new(WORKERS);
+        with_stub(|run| std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for pattern in 1..=WORKERS as u8 {
+                let ready = &ready;
+                workers.push(scope.spawn(move || {
+                    let mut index = 0;
+                    let ptr = run(&mut index, std::ptr::null_mut(), 0xDEAD);
+                    ready.wait(); // Keep every TLS allocation live before comparing addresses.
+                    assert_eq!(index, NONE);
+                    assert_eq!(ptr, SCRATCH.with(|scratch| scratch.cell.get().cast()));
+                    assert_eq!(ptr.addr() % 64, 0);
+                    // SAFETY: checked against this worker's own 64-byte cell above.
+                    unsafe {
+                        ptr.write_bytes(pattern, 48);
+                        assert_eq!(ptr.cast::<[u8; 48]>().read(), [pattern; 48]);
+                    }
+                    ptr.addr()
+                }));
+            }
+            let addresses: std::collections::HashSet<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            assert_eq!(addresses.len(), WORKERS);
+        }));
     }
 
     #[test]

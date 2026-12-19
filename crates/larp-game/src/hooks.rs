@@ -497,10 +497,6 @@ pub struct RecordRoom {
     /// are the last thing the title puts in it.
     pub region: usize,
     pub region_size: usize,
-    /// The regions, by size in bytes, whose rest behind the records was
-    /// seen unused in play. The Series S and Series X profiles have the same:
-    /// 49,283,072, the records 37,748,736 into it.
-    pub seen: &'static [usize],
     /// A record's size, and the most records the title's code is safe with:
     /// the list of those given back in a frame (image+0x8F71F50, filled by
     /// title+0xB4480) has this many places and no check. The pool itself
@@ -2067,7 +2063,6 @@ const HOOKS: &[Hooks] = &[Hooks {
         bytes: 0x77A_E300,
         region: 0x77A_EB08,
         region_size: 0x77A_EB18,
-        seen: &[49_283_072],
         record: 48,
         most: 40_000,
         taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
@@ -2461,7 +2456,13 @@ mod tests {
 
     #[test]
     fn record_room_names_the_frame_heaps_layout() {
-        let room = hooks(retail().blake3).unwrap().record_room.unwrap();
+        let hash = retail().blake3;
+        assert!(hooks(&hash[..63]).and_then(|h| h.record_room).is_none());
+        let table = hooks(hash).unwrap();
+        let room = table.record_room.unwrap();
+        let events = table.heap_events.unwrap();
+        assert_eq!(room.record, events.record_pool.record);
+        assert!(events.record_rebuild.rva + events.record_rebuild.entry.len() <= room.taken.rva);
         let [op, rel @ ..] = room.laid_out.bytes;
         assert_eq!(op, 0xE8);
         assert_eq!((room.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
