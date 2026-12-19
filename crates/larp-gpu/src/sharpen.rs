@@ -220,9 +220,13 @@ float3 from_work(float3 t, float max_linear) {
     if (tm <= 1e-6) {
         return float3(0.0, 0.0, 0.0);
     }
-    float u = min(tm, 0.9999);
+    // Invert to_work exactly up to the 65000 that sanitize lets through
+    // (#1623): the former 0.9999 / 1e-4 bounds cut every pixel to ~5000
+    // linear, flattening the sun disc before the title's bloom. The
+    // neighborhood bound below still keeps highlights from overshooting.
+    float u = min(tm, 0.99999231);
     float u2 = u * u;
-    float m = u2 / max(1.0 - u2, 1e-4);
+    float m = u2 / max(1.0 - u2, 1.0 / 65001.0);
     // Bound linear peak relative to local neighborhood so highlights never
     // spike near the Reinhard asymptote into bloom blowups or fireflies.
     m = min(m, max_linear * 1.25 + 0.25);
@@ -968,9 +972,9 @@ mod tests {
         if tm <= 1e-6 {
             return [0.0, 0.0, 0.0];
         }
-        let u = tm.min(0.9999);
+        let u = tm.min(0.999_992_31);
         let u2 = u * u;
-        let m = (u2 / (1.0 - u2).max(1e-4)).min(max_linear * 1.25 + 0.25);
+        let m = (u2 / (1.0 - u2).max(1.0 / 65001.0)).min(max_linear * 1.25 + 0.25);
         let scale = m / tm;
         [t[0] * scale, t[1] * scale, t[2] * scale]
     }
@@ -1051,6 +1055,34 @@ mod tests {
             }
         }
         pixels
+    }
+
+    #[test]
+    fn hdr_from_work_mirror_uses_the_shader_bounds() {
+        // The round-trip test runs on the Rust mirror; keep the mirror and
+        // the HLSL on the same bounds so a change to one can't pass alone.
+        assert!(SHADER_BODY.contains("float u = min(tm, 0.99999231);"));
+        assert!(SHADER_BODY.contains("float m = u2 / max(1.0 - u2, 1.0 / 65001.0);"));
+        let u = 0.999_992_31f32;
+        let u2 = u * u;
+        assert!((u2 / (1.0 - u2).max(1.0 / 65001.0) - 65000.0).abs() < 65000.0 * 0.01);
+    }
+
+    #[test]
+    fn hdr_work_space_round_trip_keeps_bright_highlights() {
+        // #1623: a flat bright area (the sun disc) must come back from the
+        // work space at its own value, not cut to the old ~5000 ceiling.
+        for &v in &[0.01f32, 0.5, 1.0, 10.0, 100.0, 1000.0, 5000.0, 20000.0, 65000.0] {
+            let w = hlsl_to_work_hdr_and_max([v, v * 0.5, v * 0.25]);
+            let out = hlsl_from_work_hdr([w[0], w[1], w[2]], w[3]);
+            let err = (out[0] - v).abs() / v;
+            assert!(err < 0.01, "linear {v} came back as {} ({err})", out[0]);
+            assert!((out[1] / out[0] - 0.5).abs() < 1e-3, "hue moved at {v}");
+        }
+        // Above sanitize's ceiling the result stays at the ceiling.
+        let w = hlsl_to_work_hdr_and_max([1.0e6, 0.0, 0.0]);
+        let out = hlsl_from_work_hdr([w[0], w[1], w[2]], w[3]);
+        assert!(out[0] <= 65000.0 * 1.01 && out[0] >= 65000.0 * 0.99, "{}", out[0]);
     }
 
     #[test]
