@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1 - Launcher startup crash fix with mod proxies and native Ultrawide Auto resolution
+
+**Upgrade from v0.8.0.** Keep your shader cache. Zero shader or runtime changes (all 25,904 verified programs and existing driver pipelines stay 100% warm).
+
+### Launcher hotfixes
+- **Ignore stray game mod proxy DLLs on Windows startup:** Restrict `vodka-launcher.exe` DLL loading strictly to Windows `System32` (`/DEPENDENTLOADFLAG:0x800` and process-local `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`) so third-party proxy DLLs such as `winmm.dll` (language patches, ViceHook, older unlockers) sitting beside `vodka.exe` no longer crash the launcher on startup, while child `vodka.exe` keeps normal DLL search so mods continue to work.
+- **Keep native resolution for Auto + Ultrawide:** Stop forcing `LARP_RESOLUTION=3440x1440` when **Resolution** is set to **Auto** and **Ultrawide** is enabled on displays such as `3840x1600`, `5120x2160` and `5120x1440`, restoring native ultrawide output and `uw-options.ini` settings alongside matching VRAM estimates and resolution previews.
+
 ## 0.8.0 - Major CPU and VRAM gains, AMD RDNA 4 crash fixes, redesigned launcher and overlays
 
 **Upgrade from v0.7.7.** Keep your shader cache. Across all 25,904 verified programs, 194 NVIDIA shader outputs (99.25% unchanged) and 9,073 to 9,863 AMD shader outputs (61.9% to 65.0% unchanged, due to the global AMD plain-branch terrain fix and ray-query hit guards) differ from v0.7.7, so compatible cached translations and driver pipelines stay reusable. Allow a brief first-launch pass to prepare the changed shaders and 13 updated ray-query replacement shaders.
