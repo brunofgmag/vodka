@@ -63,6 +63,50 @@ static MAP_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ZOOM_WHEEL: AtomicI32 = AtomicI32::new(0);
 static DRAG: Mutex<Option<DragStep>> = Mutex::new(None);
 
+// Keep HID reports separate from the mouse queue. A controller poll yields
+// the mouse cursor and can cancel a pending mouse drag at any time.
+#[derive(Default)]
+struct MapTouch {
+    pan: [f32; 2],
+    zoom: i32,
+}
+
+impl MapTouch {
+    fn push(&mut self, pan: [f32; 2], zoom: i32) {
+        for (total, delta) in self.pan.iter_mut().zip(pan) {
+            if delta.is_finite() {
+                *total = (*total + delta).clamp(-0.7, 0.7);
+            }
+        }
+        self.zoom = self.zoom.saturating_add(zoom).clamp(-1440, 1440);
+    }
+
+    fn drain(&mut self) -> (Option<DragStep>, i32) {
+        let Self { pan: [x, y], zoom } = std::mem::take(self);
+        // Use the centre of the map for touch input. The existing camera
+        // normally projects these points. Only its fallback needs pixels.
+        let drag = (x != 0.0 || y != 0.0).then(|| DragStep {
+            prev_norm: [0.5 - x / 2.0, 0.5 - y / 2.0],
+            cur_norm: [0.5 + x / 2.0, 0.5 + y / 2.0],
+            dx_px: (x * 1920.0).round() as i32,
+            dy_px: (y * 1080.0).round() as i32,
+        });
+        (drag, zoom)
+    }
+}
+
+static TOUCH: Mutex<MapTouch> = Mutex::new(MapTouch { pan: [0.0; 2], zoom: 0 });
+
+pub(super) fn map_touch(pan: [f32; 2], zoom: i32) {
+    if pan != [0.0; 2] || zoom != 0 {
+        lock(&TOUCH).push(pan, zoom);
+    }
+}
+
+pub(crate) fn take_map_touch() -> (Option<DragStep>, i32) {
+    lock(&TOUCH).drain()
+}
+
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -104,6 +148,7 @@ fn clear_map_inputs() {
 
 /// Discard any gesture interrupted by focus loss or the F10 overlay.
 pub(super) fn cancel() {
+    let _ = take_map_touch();
     lock(&UI).sync(UiMode::None);
 }
 
@@ -455,6 +500,32 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_map_gestures_do_not_leak_into_the_next_frame() {
+        map_touch([0.25, 0.0], 120);
+        let _ = take_map_touch();
+        map_touch([0.0, 0.125], -120);
+        let (drag, zoom) = take_map_touch();
+        assert_eq!(drag.unwrap().dx_px, 0);
+        assert_eq!(zoom, -120);
+        assert!(take_map_touch().0.is_none());
+    }
+
+    #[test]
+    fn map_touch_combines_reports_without_replaying_them() {
+        let mut input = MapTouch::default();
+        input.push([0.125, -0.25], 80);
+        input.push([0.125, 0.0], 40);
+        let (drag, zoom) = input.drain();
+        let drag = drag.unwrap();
+        assert_eq!(drag.prev_norm, [0.375, 0.625]);
+        assert_eq!(drag.cur_norm, [0.625, 0.375]);
+        assert_eq!((drag.dx_px, drag.dy_px, zoom), (480, -270, 120));
+        assert_eq!(input.drain(), (None, 0));
+        input.push([f32::NAN, 0.0], i32::MIN);
+        assert_eq!(input.drain(), (None, -1440));
+    }
 
     #[test]
     fn a_poll_before_the_map_receives_button_up_must_not_lose_the_click() {
