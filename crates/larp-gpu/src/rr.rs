@@ -545,15 +545,16 @@ pub(crate) fn creation_failed() {
 
 // The dispatch reset arrives after this frame's bindings. Keep them on
 // a camera cut, but discard every address before a target rebuild.
-pub(crate) fn reset_guides(keep_frame: Option<u64>) {
-    gbuffer::reset(keep_frame);
-    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
-    let _ = LOBE.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
-    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+pub(crate) fn reset_guides(cut: bool) {
+    let kept = gbuffer::reset(cut);
+    let gone = |frame: &u64| kept.is_none_or(|kept| *frame < kept);
+    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| gone(frame));
+    let _ = LOBE.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| gone(frame));
+    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| gone(frame));
 }
 
 pub(crate) fn release_guides() {
-    reset_guides(None);
+    reset_guides(false);
     convert::release_targets();
 }
 

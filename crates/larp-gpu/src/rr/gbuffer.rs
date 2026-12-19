@@ -49,8 +49,10 @@ impl SizeCache {
         self.entries.push(bound);
     }
 
-    fn reset(&mut self, keep_frame: Option<u64>) {
-        self.entries.retain(|bound| Some(bound.frame) == keep_frame);
+    fn reset(&mut self, cut: bool) -> Option<u64> {
+        let newest = cut.then(|| self.entries.iter().map(|bound| bound.frame).max()).flatten();
+        self.entries.retain(|bound| Some(bound.frame) == newest);
+        newest
     }
 
     fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
@@ -64,8 +66,8 @@ impl SizeCache {
 
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
 
-pub(super) fn reset(keep_frame: Option<u64>) {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
+pub(super) fn reset(cut: bool) -> Option<u64> {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(cut)
 }
 
 pub(crate) fn latest() -> Option<Bound> {
@@ -410,11 +412,23 @@ mod tests {
         let aux = [1280, 720];
         cache.record(Bound { frame: 12, slots: smallvec::smallvec![1], size: main });
         cache.record(Bound { frame: 13, slots: smallvec::smallvec![2], size: aux });
-        cache.reset(Some(13));
+        assert_eq!(cache.reset(true), Some(13));
         assert!(cache.latest_for(main).is_none());
         assert_eq!(cache.latest_for(aux).unwrap().frame, 13);
-        cache.reset(None);
+        assert_eq!(cache.reset(false), None);
         assert!(cache.latest().is_none());
+    }
+
+    #[test]
+    fn a_cut_keeps_this_frames_binding_whatever_frame_the_dispatch_stamps() {
+        let mut cache = SizeCache::default();
+        let main = [2560, 1440];
+        cache.record(Bound { frame: 12, slots: smallvec::smallvec![1], size: main });
+        assert_eq!(cache.reset(true), Some(12));
+        assert_eq!(cache.latest_for(main).unwrap().frame, 12);
+        assert_eq!(cache.reset(false), None);
+        assert!(cache.latest_for(main).is_none());
+        assert_eq!(cache.reset(true), None);
     }
 
     #[test]
