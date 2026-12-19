@@ -8978,8 +8978,27 @@ fn relay_worker() {
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
                 let Some(n) = landable(&fences, completed) else {
+                    // The card stood in one of the line's flights: their
+                    // lists name what the stopped ones ran, and their notes
+                    // stand in where the adapter has no device-removed data,
+                    // as at the landing. Read while the line still holds
+                    // them; the reads only try locks.
+                    let runs: Vec<&HostList> = line
+                        .line
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(flight) => Some(flight),
+                            _ => None,
+                        })
+                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                        .collect();
+                    let dred = host.removal_data(&runs);
+                    let notes = last_notes(&runs);
+                    drop(runs);
                     drop(line);
-                    fail(format_args!("device removed while checking relay fences ({completed:?})"));
+                    fail(format_args!(
+                        "device removed while checking relay fences ({completed:?}){dred}{notes}"
+                    ));
                 };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
