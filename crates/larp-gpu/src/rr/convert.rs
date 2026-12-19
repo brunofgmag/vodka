@@ -168,7 +168,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 #if SPECULAR == 2
     float3 x2 = specular * specular;
-    specular = x2 * (2.0 - x2);
+    specular = x2 * (2.0 - specular);
 #endif
     float n_dot_v = nov;
     if (camera != 0) {
