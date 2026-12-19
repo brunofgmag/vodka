@@ -780,36 +780,38 @@ pub(crate) unsafe fn encode_with_white(picture: &Picture, texel: Texel, to: *mut
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    let mut encoded = |[r, g, b]: [u8; 3]| match texel {
+        Texel::Rgba8 => u64::from(u32::from_le_bytes([r, g, b, 255])),
+        Texel::Bgra8 => u64::from(u32::from_le_bytes([b, g, r, 255])),
+        Texel::Rgb10a2 => {
+            let ten = |v: u8| u32::from(v) * 1023 / 255;
+            u64::from(match pq {
+                Some(white) => *pq_cache
+                    .entry([r, g, b])
+                    .or_insert_with(|| crate::hdr::pq_word([r, g, b], white)),
+                None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
+            })
+        }
+        Texel::Rgba16f => [linear(r), linear(g), linear(b), 1.0]
+            .iter()
+            .rev()
+            .fold(0, |word, &v| word << 16 | u64::from(half(v))),
+    };
+    let mut last = ([0; 3], encoded([0; 3]));
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
-        for (x, &[r, g, b]) in row.iter().enumerate() {
+        for (x, &colour) in row.iter().enumerate() {
+            if colour != last.0 {
+                last = (colour, encoded(colour));
+            }
             // SAFETY: as above; `x` is below the width.
             unsafe {
-                match texel {
-                    Texel::Rgba8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([r, g, b, 255]),
-                    Texel::Bgra8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([b, g, r, 255]),
-                    Texel::Rgb10a2 => {
-                        let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = match pq {
-                            Some(white) => *pq_cache
-                                .entry([r, g, b])
-                                .or_insert_with(|| crate::hdr::pq_word([r, g, b], white)),
-                            None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
-                        };
-                        out.add(4 * x).cast::<u32>().write_unaligned(v);
-                    }
-                    Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
-                        out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
-                    }
+                if texel.bytes() == 8 {
+                    out.add(8 * x).cast::<u64>().write_unaligned(last.1);
+                } else {
+                    out.add(4 * x).cast::<u32>().write_unaligned(last.1 as u32);
                 }
             }
         }
@@ -1279,6 +1281,31 @@ mod copy {
             // SAFETY: one writable R10G10B10A2 texel.
             unsafe { encode_with_white(&picture, Texel::Rgb10a2, std::ptr::from_mut(&mut word).cast(), 4, None) };
             assert_eq!(word, 1023 | (513 << 10) | (3 << 30));
+        }
+
+        #[test]
+        fn encoding_by_runs_gives_every_texel_its_own_colour() {
+            let colours = [[0; 3], [255, 128, 0], [255, 128, 0], [12, 34, 56], [0; 3], [255; 3]];
+            let picture = Picture { width: 3, height: 2, pixels: colours.to_vec() };
+            let white = Some(203.0f32.to_bits());
+            for texel in [Texel::Rgba8, Texel::Bgra8, Texel::Rgb10a2, Texel::Rgba16f] {
+                let size = texel.bytes();
+                let pitch = 3 * size + 8;
+                let mut whole = vec![0u8; pitch * 2];
+                unsafe { encode_with_white(&picture, texel, whole.as_mut_ptr(), pitch, white) };
+                for (n, colour) in colours.into_iter().enumerate() {
+                    let one = Picture { width: 1, height: 1, pixels: vec![colour] };
+                    let mut alone = vec![0u8; size];
+                    unsafe { encode_with_white(&one, texel, alone.as_mut_ptr(), size, white) };
+                    let at = n / 3 * pitch + n % 3 * size;
+                    assert_eq!(whole[at..at + size], alone, "{texel:?} {n}");
+                }
+                assert!(whole[3 * size..pitch].iter().all(|&b| b == 0));
+            }
+            let mut half_floats = [0u16; 4];
+            let orange = Picture { width: 1, height: 1, pixels: vec![[255, 0, 0]] };
+            unsafe { encode_with_white(&orange, Texel::Rgba16f, half_floats.as_mut_ptr().cast(), 8, None) };
+            assert_eq!(half_floats, [0x3c00, 0, 0, 0x3c00]);
         }
 
         #[test]
