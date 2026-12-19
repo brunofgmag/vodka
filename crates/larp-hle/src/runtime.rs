@@ -124,7 +124,27 @@ impl Title {
     /// The layer's settings file for the title (`crate::settings`): beside
     /// the saves.
     pub fn settings_file(&self) -> PathBuf {
-        self.storage.with_file_name("settings.ini")
+        self.settings_file_or(std::env::var_os("LARP_SETTINGS_FILE"))
+    }
+
+    fn settings_file_or(&self, chosen: Option<std::ffi::OsString>) -> PathBuf {
+        chosen
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| self.storage.with_file_name("settings.ini"))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn chosen_settings_file_leaves_the_saves_in_place() {
+    let root = std::env::temp_dir().join("00AB4321");
+    let title = Title { storage: root.join("storage"), ..Default::default() };
+    let chosen = std::env::temp_dir().join("ps5pro").join("settings.ini");
+    assert_eq!(title.settings_file_or(Some(chosen.clone().into())), chosen);
+    assert_eq!(title.saves(), root.join("saves"));
+    for ignored in [None, Some("".into()), Some("settings.ini".into())] {
+        assert_eq!(title.settings_file_or(ignored), root.join("settings.ini"));
     }
 }
 
