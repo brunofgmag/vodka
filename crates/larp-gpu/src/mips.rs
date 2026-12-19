@@ -2992,6 +2992,11 @@ pub(crate) fn compacted() -> [u64; 4] {
     std::array::from_fn(|i| COMPACTED[i].load(Relaxed))
 }
 
+/// Allocation bytes covered by compaction relocations published since startup.
+pub(crate) fn relocated_bytes() -> u64 {
+    COMPACTED[1].load(Relaxed)
+}
+
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled

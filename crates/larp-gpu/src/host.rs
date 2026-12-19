@@ -17511,6 +17511,7 @@ struct Meter {
     intervals: Vec<u32>,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
+    mip_relocated: u64,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -17530,6 +17531,7 @@ impl Meter {
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
+            mip_relocated: 0,
             caption: None,
             plots: Plots::new(),
         }
@@ -17579,13 +17581,15 @@ impl Meter {
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
-        let [copies, back] = if thresh != 0 {
-            [
+        let (copies, back, mip_relocated) = if thresh != 0 {
+            let total = crate::mips::relocated_bytes();
+            (
                 self.prep_copies.sample(PREPARING.each_ref().map(|v| v.load(Ordering::Relaxed))),
                 self.back_copies.sample(COPY_BACK.each_ref().map(|v| v.load(Ordering::Relaxed))),
-            ]
+                total.saturating_sub(std::mem::replace(&mut self.mip_relocated, total)),
+            )
         } else {
-            [[0; 2]; 2]
+            ([0; 2], [0; 2], 0)
         };
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
@@ -17609,6 +17613,7 @@ impl Meter {
                     copies_mb = format_args!("{:.2}", copies[1] as f64 / 1e6),
                     copyback_ms = format_args!("{:.1}", back[0] as f64 / 1e3),
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
+                    mip_relocated_mib = format_args!("{:.2}", mip_relocated as f64 / (1 << 20) as f64),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
