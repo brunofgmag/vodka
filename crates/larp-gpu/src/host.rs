@@ -2249,14 +2249,25 @@ pub(crate) fn frame_thread() {
     }
 }
 
-/// Ends the run on a host GPU failure: what failed, the removal reason and
-/// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
-/// the command, on a D3D12 that has the layer).
+/// Set once a report of the removal has the device-removed data in it
+/// ([`Host::removal_data`]), so that [`fail`] does not say it twice.
+static REMOVAL_DATA_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Ends the run on a host GPU failure: what failed, the removal reason, the
+/// device-removed data (`LARP_D3D12_DRED`) and the debug layer's first
+/// error, if any (`LARP_D3D12_DEBUG=1` names the command, on a D3D12 that
+/// has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let host = host();
     // SAFETY: a plain query.
     let reason = host.and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err());
-    finish_failure(host, failure_details(what.to_string(), reason, String::new))
+    // Most calls that find the removal know no lists (a list's reset, a
+    // present): the data is still the runtime's to give.
+    let data = || match host {
+        Some(host) if !REMOVAL_DATA_SAID.load(Ordering::Relaxed) => host.removal_data(&[]),
+        _ => String::new(),
+    };
+    finish_failure(host, failure_details(what.to_string(), reason, data))
 }
 
 fn failure_details(
@@ -13936,6 +13947,7 @@ impl Host {
     /// "unsupported" (0x887A0004) for the breadcrumbs then means only that
     /// none were recorded.
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        REMOVAL_DATA_SAID.store(true, Ordering::Relaxed);
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return missing_dred(dred_hw_on()).to_owned();
@@ -19496,6 +19508,31 @@ mod removal_tests {
             append_breadcrumbs(&mut report, &node, &[], None);
             assert!(report.contains("every reported command list had finished"));
         }
+    }
+
+    /// A removal found where no lists are known, as at a list's reset,
+    /// still reports the device-removed data. It removes the host device,
+    /// so run it alone; with `LARP_D3D12_DRED=hw` the data is the runtime's.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter with enhanced barriers; removes the host device"]
+    fn fail_without_lists_reports_removal_data() {
+        fn report(text: &str) -> ! {
+            std::panic::panic_any(text.to_owned())
+        }
+        let host = host_for(HostUse::Gameplay).expect("LARP D3D12 host");
+        on_failure(report);
+        let device: ID3D12Device5 = host.device.cast().expect("ID3D12Device5");
+        // SAFETY: removes this test process's own device.
+        unsafe { device.RemoveDevice() };
+        let text = std::panic::catch_unwind(|| {
+            fail(format_args!("a host command list did not reset"));
+        })
+        .expect_err("fail returned")
+        .downcast::<String>()
+        .expect("the report's text");
+        let data = host.removal_data(&[]);
+        eprintln!("{text}");
+        assert!(!data.is_empty() && text.contains(&data), "{text}");
     }
 }
 
