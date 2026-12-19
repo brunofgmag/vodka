@@ -110,6 +110,8 @@ pub enum Target {
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// One of the DualSense adaptive triggers' options ([`TriggerOption`]).
+    Trigger(TriggerOption),
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -134,6 +136,50 @@ pub enum Lod {
     TreeImposterDistance,
     /// `imposter.trees.fadelength` / `SLODFadeLength` of `visualsettings.dat`.
     TreeImposterFade,
+}
+
+/// One of the DualSense adaptive triggers' options ([`Target::Trigger`]),
+/// each a small number (its choices' values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerOption {
+    /// 0 VODKA's standard effects, 1 enhanced, 2 off (no effects at all). Default:
+    /// `LARP_DS_TRIGGER_STYLE`.
+    Style,
+    /// The weapons' pull: 0 off, 1 light (the same for all), 2 adaptive (each
+    /// group its own).
+    Weapons,
+    /// Firing vibration: 0 off, 1 light, 2 normal, 3 strong.
+    Bursts,
+    /// L2 while aiming: 0 off, 1 light (the same for all), 2 adaptive.
+    Aim,
+    /// A vehicle's brake (L2): 0 off, 1 light, 2 medium, 3 firm.
+    Brake,
+    /// A vehicle's throttle (R2): 0 off, 1 the lightest resistance all the way.
+    Throttle,
+    /// A vehicle's brake buzzes at its end: 0 off, 1 on.
+    BrakeBuzz,
+    /// A grenade's R2 clicks at its very end: 0 off, 1 on.
+    ThrowClick,
+    /// Both triggers free while the weapon wheel is held open: 0 off, 1 on.
+    WheelFree,
+    /// A vehicle's L2 while reversing feels like the throttle: 0 off, 1 on.
+    Reverse,
+}
+
+impl TriggerOption {
+    /// Every option, in the order of the stored values.
+    pub const ALL: [TriggerOption; 10] = [
+        TriggerOption::Style,
+        TriggerOption::Weapons,
+        TriggerOption::Bursts,
+        TriggerOption::Aim,
+        TriggerOption::Brake,
+        TriggerOption::Throttle,
+        TriggerOption::BrakeBuzz,
+        TriggerOption::Reverse,
+        TriggerOption::ThrowClick,
+        TriggerOption::WheelFree,
+    ];
 }
 
 impl Target {
@@ -174,6 +220,16 @@ impl Target {
             Target::TreeFix => Some("off"),
             Target::TitleDenoisers => Some("on"),
             Target::Lod(_) => Some("100%"),
+            Target::Trigger(o) => Some(match o {
+                TriggerOption::Style => "setx value, else game",
+                TriggerOption::Weapons => "adaptive",
+                TriggerOption::Bursts => "normal",
+                TriggerOption::Aim => "adaptive",
+                TriggerOption::Brake => "medium",
+                TriggerOption::Throttle => "light",
+                TriggerOption::BrakeBuzz | TriggerOption::ThrowClick | TriggerOption::WheelFree => "on",
+                TriggerOption::Reverse => "like the throttle",
+            }),
         }
     }
 
@@ -211,7 +267,8 @@ impl Target {
             | Target::TitleDenoisers
             | Target::Lod(_)
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => false,
+            | Target::StickCurve(_)
+            | Target::Trigger(_) => false,
         }
     }
 }
@@ -332,6 +389,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// The DualSense adaptive triggers' Enhanced style (`larp_hle` `gameinput`).
+    Triggers,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -1117,6 +1176,106 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    Setting {
+        key: "trigger_style",
+        page: Page::Triggers,
+        label: "Triggers: style",
+        about: "DualSense on USB. Off: no trigger effects. Game: VODKA's standard effects. Enhanced: weapons and cars as below.",
+        target: Target::Trigger(TriggerOption::Style),
+        choices: &[c("off", 2.0), c("game", 0.0), c("enhanced", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "trigger_weapons",
+        page: Page::Triggers,
+        label: "Triggers: weapon pull",
+        about: "Enhanced: R2 on a weapon. Adaptive: each group its own (a launcher heavy, a sniper light); light: one for all.",
+        target: Target::Trigger(TriggerOption::Weapons),
+        choices: &[c("off", 0.0), c("light", 1.0), c("adaptive", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "trigger_bursts",
+        page: Page::Triggers,
+        label: "Triggers: firing vibration",
+        about: "Enhanced: the vibration of R2 while an automatic weapon fires, at each group's own pace.",
+        target: Target::Trigger(TriggerOption::Bursts),
+        choices: &[c("off", 0.0), c("light", 1.0), c("normal", 2.0), c("strong", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "trigger_aim",
+        page: Page::Triggers,
+        label: "Triggers: aiming (L2)",
+        about: "Enhanced: L2 while aiming. Adaptive: heavier with heavier weapons (a launcher most); light: one for all.",
+        target: Target::Trigger(TriggerOption::Aim),
+        choices: &[c("off", 0.0), c("light", 1.0), c("adaptive", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "trigger_brake",
+        page: Page::Triggers,
+        label: "Triggers: car brake (L2)",
+        about: "Enhanced: L2 in a vehicle: off (free), or resistance that builds like a brake pedal, light to firm.",
+        target: Target::Trigger(TriggerOption::Brake),
+        choices: &[c("off", 0.0), c("light", 1.0), c("medium", 2.0), c("firm", 3.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "trigger_throttle",
+        page: Page::Triggers,
+        label: "Triggers: car throttle (R2)",
+        about: "Enhanced: R2 in a vehicle: off (free), or a light resistance all the way.",
+        target: Target::Trigger(TriggerOption::Throttle),
+        choices: &[c("off", 0.0), c("light", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "trigger_brake_buzz",
+        page: Page::Triggers,
+        label: "Triggers: brake end buzz",
+        about: "Enhanced: L2 in a vehicle buzzes gently once pressed to its end (with the car brake on).",
+        target: Target::Trigger(TriggerOption::BrakeBuzz),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "trigger_reverse",
+        page: Page::Triggers,
+        label: "Triggers: car reverse (L2)",
+        about: "Enhanced: once a vehicle stops and L2 reverses it, L2 feels like the throttle (as set above), or off.",
+        target: Target::Trigger(TriggerOption::Reverse),
+        choices: &[c("off", 0.0), c("like the throttle", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "trigger_throw_click",
+        page: Page::Triggers,
+        label: "Triggers: throw click",
+        about: "Enhanced: with a grenade (frag, flash), R2 gives a small click at its very end, like a pin pulled.",
+        target: Target::Trigger(TriggerOption::ThrowClick),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "trigger_wheel_free",
+        page: Page::Triggers,
+        label: "Triggers: free on weapon wheel",
+        about: "Enhanced: while L1 holds the weapon wheel open, both triggers are free (no weapon effect).",
+        target: Target::Trigger(TriggerOption::WheelFree),
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1470,6 +1629,26 @@ mod tests {
         for c in def.choices {
             assert_eq!(c.text.parse::<f64>().ok(), Some(c.value), "{}", c.text);
             assert!((f64::from(c.value as f32) - c.value).abs() < 1e-4, "{}", c.text);
+        }
+    }
+
+    #[test]
+    fn the_trigger_options_fit_their_page() {
+        let on_page: Vec<_> = SETTINGS.iter().filter(|s| s.page == Page::Triggers).collect();
+        assert_eq!(on_page.len(), TriggerOption::ALL.len());
+        for (s, o) in on_page.iter().zip(TriggerOption::ALL) {
+            assert_eq!(s.target, Target::Trigger(o), "{}", s.key);
+            assert!(s.key.starts_with("trigger_"), "{}", s.key);
+            assert!(s.label.starts_with("Triggers: "), "{}", s.key);
+            assert!(s.label.len() < 32, "{}", s.key);
+            assert!(lines(s.about, 74) <= 2, "{}: {}", s.key, s.about);
+            assert!(s.env.is_none() && !s.at_launch() && !s.ini_only() && !s.target.in_block(), "{}", s.key);
+            assert!(matches!(s.when, When::Now), "{}", s.key);
+            // The default is one of the choices (or the setx value).
+            let default = s.target.layer_default().unwrap();
+            assert!(default.contains("setx") || s.choices.iter().any(|c| c.text == default), "{}", s.key);
+            // Small whole numbers, as the layer stores them.
+            assert!(s.choices.iter().all(|c| c.value.fract() == 0.0 && (0.0..=4.0).contains(&c.value)), "{}", s.key);
         }
     }
 

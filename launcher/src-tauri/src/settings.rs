@@ -245,7 +245,11 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
+    for (page, section) in [
+        (Page::Picture, "picture"),
+        (Page::Untested, "untested"),
+        (Page::Triggers, "triggers"),
+    ] {
         let additions: Vec<_> = launcher_settings()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
@@ -466,6 +470,18 @@ mod tests {
             }
             assert!(rewrite(&saved, &change(invalid)).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn trigger_settings_are_written_to_their_section() {
+        let changes = Values::from([
+            ("trigger_style".into(), "enhanced".into()),
+            ("trigger_throttle".into(), "off".into()),
+            ("first_person".into(), "off".into()),
+        ]);
+        let text = rewrite("", &changes).unwrap();
+        assert!(text.contains("[triggers]"), "{text}");
+        assert_eq!(parse(&text), changes);
     }
 
     #[test]

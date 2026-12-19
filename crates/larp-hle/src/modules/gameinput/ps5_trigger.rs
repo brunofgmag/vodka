@@ -237,6 +237,298 @@ pub(super) fn encode(effect: Trigger) -> [u8; 11] {
     out
 }
 
+/// How the title's trigger effects reach the pad (`LARP_DS_TRIGGER_STYLE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Style {
+    /// No trigger effects at all: both triggers free.
+    Off,
+    /// As the title builds them.
+    Game,
+    /// A vehicle's L2 and R2 as pedals, and each known weapon's triggers its
+    /// own (see [`enhance_on`]); the rest as the title builds it.
+    Enhanced,
+}
+
+impl Style {
+    pub(super) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("enhanced") || v == "1" => Self::Enhanced,
+            Some(v) if v.eq_ignore_ascii_case("off") => Self::Off,
+            _ => Self::Game,
+        }
+    }
+}
+
+/// The title's brake in a vehicle: L2 resistance only past its first zones
+/// (the free travel first; the title starts it at zone 5 to 7). Aiming has
+/// resistance from the first zone.
+pub(super) fn is_vehicle_brake(effect: Trigger) -> bool {
+    matches!(effect, Trigger::MultiFeedback(z)
+        if z[..3].iter().all(|&s| s == 0) && z[3..].iter().any(|&s| s > 0))
+}
+
+/// The R2 notch in a vehicle: one bump in one zone past the middle.
+pub(super) fn is_throttle_notch(effect: Trigger) -> bool {
+    matches!(effect, Trigger::MultiFeedback(z)
+        if z.iter().filter(|&&s| s > 0).count() == 1 && z[..5].iter().all(|&s| s == 0))
+}
+
+/// The [`Style::Enhanced`] options (F10, Triggers page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Options {
+    /// The weapons' R2 pull: 0 off, 1 light (the same for all), 2 adaptive
+    /// (each group its own).
+    pub weapons: u8,
+    /// Firing vibration: 0 off, 1 light, 2 normal, 3 strong.
+    pub bursts: u8,
+    /// L2 while aiming: 0 off, 1 light (the same for all), 2 adaptive (heavier
+    /// with heavier weapons).
+    pub aim: u8,
+    /// A vehicle's brake (L2): 0 off, 1 light, 2 medium, 3 firm.
+    pub brake: u8,
+    /// A vehicle's throttle (R2): 0 off, 1 the lightest resistance all the way.
+    pub throttle: u8,
+    /// A vehicle's brake buzzes gently once pressed to its end.
+    pub brake_buzz: bool,
+    /// A grenade's R2 clicks at its very end ([`idle_r2`]).
+    pub throw_click: bool,
+    /// Both triggers are free while the weapon wheel is held open (L1).
+    pub wheel_free: bool,
+    /// A vehicle's L2 while it reverses (the title gives it no brake then)
+    /// feels like the throttle ([`throttle`]).
+    pub reverse: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            weapons: 2,
+            bursts: 2,
+            aim: 2,
+            brake: 2,
+            throttle: 1,
+            brake_buzz: true,
+            throw_click: true,
+            wheel_free: true,
+            reverse: true,
+        }
+    }
+}
+
+/// [`Options::throttle`]: the lightest resistance the pad has, even from the
+/// start (no step).
+pub(super) const THROTTLE: Trigger = Trigger::Feedback {
+    position: 0,
+    strength: 1,
+};
+
+/// A vehicle's throttle as [`Options::throttle`] asks (`None`: free).
+pub(super) fn throttle(options: Options) -> Option<Trigger> {
+    match options.throttle {
+        0 => None,
+        _ => Some(THROTTLE),
+    }
+}
+
+/// [`Options::brake_buzz`]: the brake once pressed to its end, a gentle buzz
+/// in its last zones, as a brake at its limit.
+pub(super) const BRAKE_END: Trigger = Trigger::MultiVibration {
+    frequency: 30,
+    amplitudes: [0, 0, 0, 0, 0, 0, 0, 1, 2, 2],
+};
+
+/// [`Options::aim`]: the lightest even resistance, only over the second half
+/// of the pull, with no step in it (the title's starts in steps, which reads
+/// as a click).
+pub(super) const AIM: Trigger = Trigger::Feedback {
+    position: 5,
+    strength: 1,
+};
+
+/// [`Options::aim`] adaptive: the lightest even resistance (no step), over
+/// more of the pull with heavier weapons: a pistol only near the end, a
+/// launcher from early on; a weapon not known gets a pistol's.
+pub(super) fn aim_of(group: u32) -> Trigger {
+    let position = match group {
+        group::RIFLE | group::REPEATER | group::SHOTGUN | group::SNIPER => 5,
+        group::MG | group::HEAVY => 4,
+        group::LAUNCHER => 2,
+        _ => 7,
+    };
+    Trigger::Feedback {
+        position,
+        strength: 1,
+    }
+}
+
+/// A vehicle's brake: a short free travel, then resistance that builds to a
+/// pedal as firm as `brake` asks; firmer when the title asks for more.
+pub(super) fn brake(title: Trigger, brake: u8) -> Trigger {
+    let hard = matches!(title, Trigger::MultiFeedback(z) if z.iter().any(|&s| s >= 3));
+    let (from, to) = match brake {
+        0 => return Trigger::Off,
+        1 => (1, 3),
+        2 => (2, 6),
+        _ => (3, 8),
+    };
+    Trigger::Slope {
+        start: 2,
+        end: 8,
+        start_strength: if hard { (from + 1).min(8) } else { from },
+        end_strength: if hard { (to + 2).min(8) } else { to },
+    }
+}
+
+/// A weapon group's own triggers in the [`Style::Enhanced`] style, after how
+/// such a weapon's real trigger feels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WeaponProfile {
+    /// R2 while the weapon is drawn: the pull and where it breaks.
+    pub r2: Trigger,
+    /// R2 while it fires (the title's firing vibration): the amplitude, and
+    /// the frequency (`None`: the title's own).
+    pub fire: Option<(u8, Option<u8>)>,
+}
+
+/// The title's weapon groups (`joaat("GROUP_<NAME>")`, what its
+/// `GET_WEAPONTYPE_GROUP` returns; see `larp_loader::weapon_key`).
+pub(super) mod group {
+    pub const PISTOL: u32 = 0x18d5_fa97;
+    pub const REVOLVER: u32 = 0xbe5b_8969;
+    pub const SMG: u32 = 0xc6e9_a5c5;
+    pub const RIFLE: u32 = 0x39d5_c192;
+    pub const REPEATER: u32 = 0xdc8f_b3e9;
+    pub const MG: u32 = 0x451b_04bc;
+    pub const SHOTGUN: u32 = 0x3343_1399;
+    pub const SNIPER: u32 = 0xb7bb_d827;
+    pub const HEAVY: u32 = 0xa27a_4f9f;
+    pub const LAUNCHER: u32 = 0x9928_27f7;
+    pub const THROWN: u32 = 0x5c4c_5883;
+    pub const MELEE: u32 = 0xd493_21d4;
+}
+
+/// Each weapon group's profile. A group not listed (melee and thrown, which
+/// the title gives no trigger effect, or one not known) keeps the title's.
+pub(super) fn weapon_profile(group: u32) -> Option<WeaponProfile> {
+    let pull = |start: u8, end: u8, strength: u8| Trigger::Weapon {
+        start,
+        end,
+        strength,
+    };
+    let (r2, fire) = match group {
+        // Pistols: short take-up, a firm wall halfway, a crisp break.
+        group::PISTOL => (pull(3, 5, 5), None),
+        // Revolvers: a long, heavy double-action pull that breaks at the end.
+        group::REVOLVER => (pull(2, 8, 7), None),
+        // Sniper rifles: a light, short, clean break.
+        group::SNIPER => (pull(4, 5, 3), None),
+        // Repeaters (lever and bolt rifles): a medium, clean break.
+        group::REPEATER => (pull(3, 5, 4), None),
+        // Assault rifles: a longer, firmer pull; about 600 rounds a minute.
+        group::RIFLE => (pull(3, 7, 5), Some((6, Some(10)))),
+        // SMGs: a light pull; a faster, lighter burst.
+        group::SMG => (pull(3, 5, 3), Some((4, Some(14)))),
+        // Shotguns: a heavy pull; each shot a full kick at the title's pace.
+        group::SHOTGUN => (pull(3, 6, 6), Some((8, None))),
+        // Machine guns, and the heavy group (the title's light machine guns):
+        // a hard pull, a slow and strong burst.
+        group::MG | group::HEAVY => (pull(3, 6, 7), Some((8, Some(9)))),
+        // Launchers: a long, very heavy pull.
+        group::LAUNCHER => (pull(2, 8, 8), None),
+        // Melee attacks with a button; thrown weapons get [`idle_r2`].
+        group::MELEE | group::THROWN => return None,
+        _ => return None,
+    };
+    Some(WeaponProfile { r2, fire })
+}
+
+/// The grenades among the thrown weapons, by weapon hash (Kerosene's list):
+/// a pin to pull. Sticky bombs and molotovs have none.
+pub(super) const GRENADES: [u32; 2] = [
+    0xc24e_18bf, // Frag Grenade
+    0x82ac_e2d4, // Flash Grenade
+];
+
+/// R2 for a weapon in hand (its `group` and `hash`) that the title gives no
+/// R2 effect at all.
+pub(super) fn idle_r2(group: u32, hash: u32) -> Option<Trigger> {
+    // A grenade (R2 throws it): free, then a small click at the very end, as
+    // a pin pulled.
+    (group == group::THROWN && GRENADES.contains(&hash)).then_some(Trigger::Weapon {
+        start: 7,
+        end: 8,
+        strength: 3,
+    })
+}
+
+/// R2 for a weapon drawn, as [`Options::weapons`] asks.
+fn pull_of(profile: WeaponProfile, options: Options) -> Trigger {
+    match options.weapons {
+        0 => Trigger::Off,
+        1 => LIGHT_PULL,
+        _ => profile.r2,
+    }
+}
+
+/// [`Options::weapons`] light: one light, short pull with a soft break, the
+/// same for every weapon.
+pub(super) const LIGHT_PULL: Trigger = Trigger::Weapon {
+    start: 3,
+    end: 5,
+    strength: 2,
+};
+
+/// The title's weapon effect on R2 made `profile`'s.
+fn for_weapon(effect: Trigger, profile: WeaponProfile, options: Options) -> Trigger {
+    match effect {
+        Trigger::Weapon { .. } => pull_of(profile, options),
+        Trigger::Vibration {
+            position,
+            amplitude,
+            frequency,
+        } => {
+            let (amplitude, frequency) = match profile.fire {
+                Some((own, rate)) => (own, rate.unwrap_or(frequency)),
+                None => (amplitude, frequency),
+            };
+            let amplitude = match options.bursts {
+                0 => return pull_of(profile, options),
+                1 => amplitude.div_ceil(2),
+                2 => amplitude,
+                _ => (amplitude * 3 / 2).min(8),
+            };
+            Trigger::Vibration {
+                position,
+                amplitude: amplitude.max(1),
+                frequency,
+            }
+        }
+        _ => effect,
+    }
+}
+
+/// `effect` on L2 (`left`) or R2 in the [`Style::Enhanced`] style, with
+/// `weapon` the group of the weapon in hand (0: none): a vehicle's brake and
+/// throttle made pedals, aiming made light or free, a weapon group's pull and
+/// bursts made its own; anything else as the title built it.
+pub(super) fn enhance_on(effect: Trigger, left: bool, weapon: u32, options: Options) -> Trigger {
+    if left && is_vehicle_brake(effect) {
+        brake(effect, options.brake)
+    } else if !left && is_throttle_notch(effect) {
+        throttle(options).unwrap_or(Trigger::Off)
+    } else if left && matches!(effect, Trigger::MultiFeedback(_)) {
+        match options.aim {
+            0 => Trigger::Off,
+            1 => AIM,
+            _ => aim_of(weapon),
+        }
+    } else if !left && let Some(profile) = weapon_profile(weapon) {
+        for_weapon(effect, profile, options)
+    } else {
+        effect
+    }
+}
+
 /// The trigger effect of `kind` with the values `v` (the object from +0x10),
 /// `None` for a kind that is not a trigger's.
 pub(super) fn decode(kind: i32, v: &[u8; 16]) -> Option<Trigger> {
@@ -274,6 +566,179 @@ pub(super) fn decode(kind: i32, v: &[u8; 16]) -> Option<Trigger> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_parses() {
+        assert_eq!(Style::parse(None), Style::Game);
+        assert_eq!(Style::parse(Some(" Enhanced ")), Style::Enhanced);
+        assert_eq!(Style::parse(Some("game")), Style::Game);
+        assert_eq!(Style::parse(Some("nonsense")), Style::Game);
+    }
+
+    #[test]
+    fn weapon_groups_get_their_own_triggers() {
+        use super::group::*;
+        // The groups are joaat("GROUP_<NAME>"), as the title's native returns.
+        let joaat = |s: &str| {
+            let mut h: u32 = 0;
+            for c in s.to_ascii_lowercase().bytes() {
+                h = h.wrapping_add(u32::from(c));
+                h = h.wrapping_add(h << 10);
+                h ^= h >> 6;
+            }
+            h = h.wrapping_add(h << 3);
+            h ^= h >> 11;
+            h.wrapping_add(h << 15)
+        };
+        for (name, value) in [
+            ("GROUP_PISTOL", PISTOL),
+            ("GROUP_REVOLVER", REVOLVER),
+            ("GROUP_SMG", SMG),
+            ("GROUP_RIFLE", RIFLE),
+            ("GROUP_REPEATER", REPEATER),
+            ("GROUP_MG", MG),
+            ("GROUP_SHOTGUN", SHOTGUN),
+            ("GROUP_SNIPER", SNIPER),
+            ("GROUP_HEAVY", HEAVY),
+            ("GROUP_LAUNCHER", LAUNCHER),
+            ("GROUP_THROWN", THROWN),
+            ("GROUP_MELEE", MELEE),
+        ] {
+            assert_eq!(joaat(name), value, "{name}");
+        }
+        let o = Options::default();
+        // What the title sends for any gun, from a log.
+        let pull = Trigger::Weapon { start: 2, end: 6, strength: 3 };
+        let burst = Trigger::Vibration { position: 0, amplitude: 4, frequency: 13 };
+        let strength = |g, o| match enhance_on(pull, false, g, o) {
+            Trigger::Weapon { strength, .. } => strength,
+            other => panic!("{other:?}"),
+        };
+        // Revolvers are heavier than pistols, sniper rifles lightest.
+        assert!(strength(REVOLVER, o) > strength(PISTOL, o));
+        assert!(strength(SNIPER, o) < strength(PISTOL, o));
+        assert_eq!(strength(LAUNCHER, o), 8);
+        assert_eq!(
+            enhance_on(pull, false, REVOLVER, o),
+            Trigger::Weapon { start: 2, end: 8, strength: 7 }
+        );
+        // The pull option: off frees R2, light is one pull for all.
+        let off = Options { weapons: 0, ..o };
+        assert_eq!(enhance_on(pull, false, PISTOL, off), Trigger::Off);
+        let light = Options { weapons: 1, ..o };
+        assert_eq!(enhance_on(pull, false, PISTOL, light), LIGHT_PULL);
+        assert_eq!(enhance_on(pull, false, LAUNCHER, light), LIGHT_PULL);
+        // Bursts at each group's own pace; shotguns keep the title's.
+        assert_eq!(
+            enhance_on(burst, false, RIFLE, o),
+            Trigger::Vibration { position: 0, amplitude: 6, frequency: 10 }
+        );
+        assert_eq!(
+            enhance_on(burst, false, SMG, o),
+            Trigger::Vibration { position: 0, amplitude: 4, frequency: 14 }
+        );
+        let slow = Trigger::Vibration { position: 0, amplitude: 4, frequency: 3 };
+        assert_eq!(
+            enhance_on(slow, false, SHOTGUN, o),
+            Trigger::Vibration { position: 0, amplitude: 8, frequency: 3 }
+        );
+        assert_eq!(enhance_on(burst, false, PISTOL, o), burst);
+        // The bursts option: off keeps the pull, light halves, strong adds half.
+        let off = Options { bursts: 0, ..o };
+        assert_eq!(enhance_on(burst, false, RIFLE, off), enhance_on(pull, false, RIFLE, o));
+        let light = Options { bursts: 1, ..o };
+        assert_eq!(
+            enhance_on(burst, false, RIFLE, light),
+            Trigger::Vibration { position: 0, amplitude: 3, frequency: 10 }
+        );
+        let strong = Options { bursts: 3, ..o };
+        assert_eq!(
+            enhance_on(burst, false, RIFLE, strong),
+            Trigger::Vibration { position: 0, amplitude: 8, frequency: 10 }
+        );
+        // Aiming: adaptive by default (heavier with heavier weapons), light the
+        // same for all, or none.
+        let aim = Trigger::MultiFeedback([1, 1, 1, 1, 1, 1, 1, 2, 2, 1]);
+        // Heavier: the resistance starts earlier in the pull (lower position).
+        let aim_start = |g, o| match enhance_on(aim, true, g, o) {
+            Trigger::Feedback { position, strength: 1 } => position,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(aim_start(PISTOL, o), 7);
+        assert!(aim_start(RIFLE, o) < aim_start(PISTOL, o));
+        assert!(aim_start(LAUNCHER, o) < aim_start(MG, o));
+        assert!(aim_start(LAUNCHER, o) > 0);
+        assert_eq!(aim_start(0x1234_5678, o), 7);
+        let light = Options { aim: 1, ..o };
+        assert_eq!(enhance_on(aim, true, LAUNCHER, light), AIM);
+        assert_eq!(enhance_on(aim, true, PISTOL, Options { aim: 0, ..o }), Trigger::Off);
+        // Melee and thrown weapons, and unknown groups, keep the title's.
+        assert_eq!(enhance_on(pull, false, MELEE, o), pull);
+        assert_eq!(enhance_on(pull, false, THROWN, o), pull);
+        assert_eq!(enhance_on(pull, false, 0x1234_5678, o), pull);
+        // Releases stay releases.
+        assert_eq!(enhance_on(Trigger::Off, false, RIFLE, o), Trigger::Off);
+        // A grenade clicks only at the very end of R2; other thrown weapons
+        // (a sticky bomb, a molotov) and other groups have nothing.
+        let click = Some(Trigger::Weapon { start: 7, end: 8, strength: 3 });
+        assert_eq!(idle_r2(THROWN, 0xc24e_18bf), click);
+        assert_eq!(idle_r2(THROWN, 0x82ac_e2d4), click);
+        assert_eq!(idle_r2(THROWN, 0x25ea_e03c), None); // Sticky Bomb
+        assert_eq!(idle_r2(THROWN, 0x517a_b3f0), None); // Molotov
+        assert_eq!(idle_r2(PISTOL, 0xc24e_18bf), None);
+        assert_eq!(idle_r2(MELEE, 0), None);
+        // Every pull is one the pad takes.
+        for g in [PISTOL, REVOLVER, SMG, RIFLE, REPEATER, MG, SHOTGUN, SNIPER, HEAVY, LAUNCHER] {
+            let Some(WeaponProfile {
+                r2: Trigger::Weapon { start, end, strength },
+                ..
+            }) = weapon_profile(g)
+            else {
+                panic!("{g:#x}");
+            };
+            assert!((2..=7).contains(&start) && end > start && end <= 8);
+            assert!((1..=8).contains(&strength));
+        }
+    }
+
+    #[test]
+    fn enhanced_vehicles_get_pedals() {
+        let o = Options::default();
+        // The title's brake (L2) and R2 notch in a car, from a log.
+        let brake_light = Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 0, 2, 1, 1]);
+        let brake_hard = Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]);
+        let notch = Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 0, 1, 0, 0]);
+        let aim = Trigger::MultiFeedback([1, 1, 1, 1, 1, 1, 1, 2, 2, 1]);
+        assert!(is_vehicle_brake(brake_light) && is_vehicle_brake(brake_hard));
+        assert!(is_vehicle_brake(Trigger::MultiFeedback([0, 0, 0, 0, 0, 2, 3, 3, 2, 2])));
+        assert!(!is_vehicle_brake(aim) && !is_vehicle_brake(Trigger::Off));
+        assert!(is_throttle_notch(notch) && !is_throttle_notch(aim));
+        // The throttle: light all the way; or free.
+        assert_eq!(enhance_on(notch, false, 0, o), THROTTLE);
+        assert_eq!(enhance_on(notch, false, 0, Options { throttle: 0, ..o }), Trigger::Off);
+        assert_eq!(Style::parse(Some("off")), Style::Off);
+        let pedal = encode(THROTTLE);
+        assert_eq!(pedal[0], 0x21);
+        assert_eq!(u16::from_le_bytes([pedal[1], pedal[2]]), 0b11_1111_1111);
+        // The brake: firmer when the title asks for more, and as the option asks.
+        let end_of = |t| match t {
+            Trigger::Slope { end_strength, .. } => end_strength,
+            other => panic!("{other:?}"),
+        };
+        assert!(end_of(enhance_on(brake_hard, true, 0, o)) > end_of(enhance_on(brake_light, true, 0, o)));
+        let light = end_of(enhance_on(brake_light, true, 0, Options { brake: 1, ..o }));
+        let firm = end_of(enhance_on(brake_light, true, 0, Options { brake: 3, ..o }));
+        assert!(light < end_of(enhance_on(brake_light, true, 0, o)) && firm == 8);
+        assert_eq!(enhance_on(brake_light, true, 0, Options { brake: 0, ..o }), Trigger::Off);
+        // A car's pedals win over a weapon in hand.
+        assert!(matches!(enhance_on(brake_light, true, group::RIFLE, o), Trigger::Slope { .. }));
+        // The brake starts after some free travel; its end buzzes in its last zones.
+        let b = encode(brake(brake_hard, 2));
+        assert_eq!(u16::from_le_bytes([b[1], b[2]]) & 0b11, 0);
+        let end = encode(BRAKE_END);
+        assert_eq!(end[0], 0x26);
+        assert_eq!(u16::from_le_bytes([end[1], end[2]]), 0b11_1000_0000);
+    }
 
     #[test]
     fn trigger_encodings() {

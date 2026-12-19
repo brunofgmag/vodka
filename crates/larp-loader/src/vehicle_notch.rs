@@ -63,6 +63,27 @@ static PAD: AtomicUsize = AtomicUsize::new(0);
 /// The last decision logged, to log changes only.
 static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// Whether the player is in a vehicle, as the producer last found it (each
+/// frame while active).
+static IN_VEHICLE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the player is in a vehicle (as of the title's last frame; false
+/// while the notch is not active).
+pub fn in_vehicle() -> bool {
+    ACTIVE.load(Ordering::Relaxed) && IN_VEHICLE.load(Ordering::Relaxed)
+}
+
+/// The class of the player's vehicle (`vehicle+250`), `u32::MAX` when none.
+static CLASS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The class of the player's vehicle (`vehicle+250`: 8 motorcycles, 13
+/// bicycles, 14 boats as in the title's family of games), `None` when not
+/// in one or while the notch is not active.
+pub fn vehicle_class() -> Option<u8> {
+    let class = CLASS.load(Ordering::Relaxed);
+    (in_vehicle() && class != u32::MAX).then_some(class as u8)
+}
+
 /// Enables or disables the PS5 R2 notch at runtime (e.g. when a PlayStation
 /// pad connects or disconnects after startup).
 pub fn set_active(on: bool) {
@@ -134,6 +155,7 @@ extern "system" fn producer(owner: usize, player: usize) -> u8 {
 /// # Safety
 /// `owner` and `player` are what the title passes its vehicle producer.
 unsafe fn notch(owner: usize, player: usize) {
+    IN_VEHICLE.store(false, Ordering::Relaxed);
     if owner == 0 || player == 0 {
         return;
     }
@@ -150,7 +172,11 @@ unsafe fn notch(owner: usize, player: usize) {
         if vehicle == 0 {
             return;
         }
+        IN_VEHICLE.store(true, Ordering::Relaxed);
         let class = *((vehicle + 250) as *const u8);
+        if CLASS.swap(u32::from(class), Ordering::Relaxed) != u32::from(class) {
+            tracing::info!(class, "vehicle: the player's vehicle class");
+        }
         if class == 8 {
             return;
         }

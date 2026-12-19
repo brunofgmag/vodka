@@ -1676,5 +1676,22 @@ export default {
   "You're up to date": "已是最新版本",
   "Your settings, saves and shader cache are kept.": "設定、存檔和著色器快取都會保留。",
   "{0} {1} + {0} FG 2×": "{0} {1}模式 + {0} 2× 影格生成",
-  "{0} · {1} video memory": "{0} · {1} 顯示記憶體"
+  "{0} · {1} video memory": "{0} · {1} 顯示記憶體",
+  "Enhanced": "增強",
+  "Light": "輕",
+  "Adaptive": "自適應",
+  "Normal": "正常",
+  "Strong": "強",
+  "Firm": "硬",
+  "Like the throttle": "同油門",
+  "Triggers: style": "扳機：樣式",
+  "Triggers: weapon pull": "扳機：武器阻力",
+  "Triggers: firing vibration": "扳機：射擊震動",
+  "Triggers: aiming (L2)": "扳機：瞄準（L2）",
+  "Triggers: car brake (L2)": "扳機：車輛煞車（L2）",
+  "Triggers: car throttle (R2)": "扳機：車輛油門（R2）",
+  "Triggers: brake end buzz": "扳機：煞車末端震動",
+  "Triggers: car reverse (L2)": "扳機：車輛倒車（L2）",
+  "Triggers: throw click": "扳機：投擲喀嗒",
+  "Triggers: free on weapon wheel": "扳機：武器輪盤時釋放"
 } satisfies Record<string, string>

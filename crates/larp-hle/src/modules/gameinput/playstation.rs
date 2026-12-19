@@ -242,6 +242,9 @@ fn clear_effects() {
     *HOOKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+    *TITLE_EFFECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = [None, None];
     *TITLE_LIGHTBAR
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -433,15 +436,24 @@ pub(super) fn triggers() -> Triggers {
     if intensity == super::ps5_trigger::Intensity::Off {
         return Triggers::default();
     }
-    let raw = if super::Feedback::current().enabled() {
+    let vibrates = super::Feedback::current().enabled();
+    let mut raw = if vibrates {
         per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
     } else {
-        let built = lock_triggers(&HOOKED);
-        Triggers {
-            left: super::ps5_trigger::without_vibration(built.left),
-            right: super::ps5_trigger::without_vibration(built.right),
-        }
+        lock_triggers(&HOOKED)
     };
+    let style = trigger_style();
+    // The weapon in hand is read only for the Enhanced style.
+    larp_loader::weapon_key::set_enabled(style == super::ps5_trigger::Style::Enhanced);
+    match style {
+        super::ps5_trigger::Style::Off => return Triggers::default(),
+        super::ps5_trigger::Style::Enhanced => enhance(&mut raw),
+        super::ps5_trigger::Style::Game => {}
+    }
+    if !vibrates {
+        raw.left = super::ps5_trigger::without_vibration(raw.left);
+        raw.right = super::ps5_trigger::without_vibration(raw.right);
+    }
     Triggers {
         left: super::ps5_trigger::scale_encoded(raw.left, intensity),
         right: super::ps5_trigger::scale_encoded(raw.right, intensity),
@@ -494,6 +506,214 @@ pub(super) fn set_levels(feedback: super::Feedback, left: f32, right: f32) {
         left: vibration(left),
         right: vibration(right),
     };
+    drop(levels);
+    log_levels(left, right);
+}
+
+/// The last effect the title asked of L2 and of R2 (`None`: none yet), kept
+/// as the title built it, so [`enhance`] follows the F10 options and the
+/// weapon in hand at once, not only when the title next sends an effect.
+static TITLE_EFFECTS: std::sync::Mutex<[Option<super::ps5_trigger::Trigger>; 2]> =
+    std::sync::Mutex::new([None, None]);
+
+/// [`super::ps5_trigger::Style::Enhanced`]: `raw` (the title's effects) made
+/// the enhanced ones, by the F10 Triggers options and the weapon in hand.
+fn enhance(raw: &mut Triggers) {
+    use super::ps5_trigger as t;
+    let options = trigger_options();
+    let titles = *TITLE_EFFECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let weapon = larp_loader::weapon_key::group();
+    // In a vehicle (as the title's vehicle producer finds it), or while L2 is
+    // the title's brake.
+    let braking = titles[0].is_some_and(t::is_vehicle_brake);
+    let in_vehicle = braking || larp_loader::vehicle_notch::in_vehicle();
+    let sides = [
+        (titles[0], &mut raw.left, true),
+        (titles[1], &mut raw.right, false),
+    ];
+    for (title, slot, left) in sides {
+        if let Some(effect) = title {
+            // A release is no effect: the pad loop sends the pad its release.
+            let bytes = t::encode(t::enhance_on(effect, left, weapon, options));
+            *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
+        }
+    }
+    // A grenade, which the title gives no R2 effect, clicks at the end.
+    if !in_vehicle
+        && options.throw_click
+        && raw.right[0] == 0
+        && let Some(idle) = t::idle_r2(weapon, larp_loader::weapon_key::hash())
+    {
+        raw.right = t::encode(idle);
+    }
+    // While the weapon wheel is held open (L1), both triggers are free: they
+    // pick a weapon there, not fire one.
+    if !in_vehicle
+        && options.wheel_free
+        && WHEEL_HELD.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        raw.left = [0; 11];
+        raw.right = [0; 11];
+    }
+    if in_vehicle {
+        // R2 is a throttle pedal even when the title sends it nothing (its
+        // notch comes and goes with the throttle).
+        if raw.right[0] == 0
+            && let Some(pedal) = t::throttle(options)
+        {
+            raw.right = t::encode(pedal);
+        }
+        // Stopped or reversing, the title gives L2 no brake: L2 reverses then,
+        // so it is a pedal like the throttle.
+        if !braking
+            && options.reverse
+            && raw.left[0] == 0
+            && let Some(pedal) = t::throttle(options)
+        {
+            raw.left = t::encode(pedal);
+        }
+        // The brake pressed to its end buzzes gently.
+        if braking
+            && options.brake_buzz
+            && options.brake > 0
+            && BRAKE_AT_END.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            raw.left = t::encode(t::BRAKE_END);
+        }
+    }
+}
+
+/// The F10 Triggers options, each at its default where not set.
+fn trigger_options() -> super::ps5_trigger::Options {
+    use larp_game::settings::TriggerOption as O;
+    let get = |o| crate::settings::trigger_option(o);
+    let d = super::ps5_trigger::Options::default();
+    super::ps5_trigger::Options {
+        weapons: get(O::Weapons).unwrap_or(d.weapons),
+        bursts: get(O::Bursts).unwrap_or(d.bursts),
+        aim: get(O::Aim).unwrap_or(d.aim),
+        brake: get(O::Brake).unwrap_or(d.brake),
+        throttle: get(O::Throttle).unwrap_or(d.throttle),
+        brake_buzz: get(O::BrakeBuzz).map_or(d.brake_buzz, |v| v != 0),
+        throw_click: get(O::ThrowClick).map_or(d.throw_click, |v| v != 0),
+        wheel_free: get(O::WheelFree).map_or(d.wheel_free, |v| v != 0),
+        reverse: get(O::Reverse).map_or(d.reverse, |v| v != 0),
+    }
+}
+
+/// Whether L2 is pressed (almost) to its end, from the pad's reports: set at
+/// 92% of its travel, cleared under 85%, so it does not flicker at the edge.
+static BRAKE_AT_END: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether L1, which holds the weapon wheel open, is held, from the pad's
+/// reports.
+static WHEEL_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes the pad's buttons, for [`WHEEL_HELD`].
+#[cfg_attr(not(windows), allow(dead_code))]
+fn note_buttons(buttons: u32) {
+    WHEEL_HELD.store(
+        buttons & super::LEFT_SHOULDER != 0,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Notes how far L2 is pressed (0 to 1), for [`BRAKE_AT_END`].
+#[cfg_attr(not(windows), allow(dead_code))]
+fn note_brake_pull(pull: f32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if pull >= 0.92 {
+        BRAKE_AT_END.store(true, Relaxed);
+    } else if pull < 0.85 {
+        BRAKE_AT_END.store(false, Relaxed);
+    }
+}
+
+/// The triggers' style: the F10 Triggers page's, else `LARP_DS_TRIGGER_STYLE`
+/// (`game`, the default, or `enhanced`: a vehicle's triggers as pedals and
+/// each weapon group's its own; see [`super::ps5_trigger::enhance_on`]).
+fn trigger_style() -> super::ps5_trigger::Style {
+    use super::ps5_trigger::Style;
+    static ENV: std::sync::LazyLock<Style> = std::sync::LazyLock::new(|| {
+        let style = Style::parse(std::env::var("LARP_DS_TRIGGER_STYLE").ok().as_deref());
+        tracing::info!("adaptive triggers: style {style:?} (LARP_DS_TRIGGER_STYLE)");
+        style
+    });
+    match crate::settings::trigger_option(larp_game::settings::TriggerOption::Style) {
+        Some(0) => Style::Game,
+        Some(1) => Style::Enhanced,
+        Some(_) => Style::Off,
+        None => *ENV,
+    }
+}
+
+/// `LARP_DS_TRIGGER_LOG=1`: logs every change in what the title asks of L2
+/// and R2, to see which effects it builds for which weapon or vehicle. Off by
+/// default; at most [`TRIGGER_LOG_MAX`] lines a run.
+fn trigger_log() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| env_flag("LARP_DS_TRIGGER_LOG"));
+    *ON
+}
+
+const TRIGGER_LOG_MAX: u32 = 20_000;
+
+/// Counts a trigger log line; false once the run's lines are used up.
+fn trigger_log_line() -> bool {
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < TRIGGER_LOG_MAX
+}
+
+/// Logs the title's effect for L2 (target 2) or R2 (target 3) when it differs
+/// from the last one it sent for that trigger.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn log_effect(target: u32, kind: i32, values: &[u8; 16]) {
+    if !trigger_log() || !(2..=3).contains(&target) {
+        return;
+    }
+    static LAST: std::sync::Mutex<[(i32, [u8; 16]); 2]> = std::sync::Mutex::new([(-1, [0; 16]); 2]);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot = &mut last[(target - 2) as usize];
+    if *slot == (kind, *values) {
+        return;
+    }
+    *slot = (kind, *values);
+    drop(last);
+    if !trigger_log_line() {
+        return;
+    }
+    let effect = super::ps5_trigger::decode(kind, values);
+    tracing::info!(
+        trigger = if target == 2 { "L2" } else { "R2" },
+        kind,
+        values = ?&values[..11],
+        "adaptive triggers: title effect {effect:?}"
+    );
+}
+
+/// Logs the trigger rumble levels `SetRumble` carries when either moves by
+/// 0.05 or more, starts or stops.
+fn log_levels(left: f32, right: f32) {
+    if !trigger_log() {
+        return;
+    }
+    static LAST: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 0.0));
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let moved = |was: f32, now: f32| (was - now).abs() >= 0.05 || ((was > 0.0) != (now > 0.0));
+    if !moved(last.0, left) && !moved(last.1, right) {
+        return;
+    }
+    *last = (left, right);
+    drop(last);
+    if trigger_log_line() {
+        tracing::info!("adaptive triggers: title trigger rumble L2 {left:.2} R2 {right:.2}");
+    }
 }
 
 /// `LARP_DS_TRIGGER_RUMBLE=wall`, as [`larp_core::switch::word`] reads it.
@@ -679,6 +899,7 @@ pub(super) fn install_hook() {
     unsafe {
         larp_loader::vehicle_notch::install(base, size, log, active);
         larp_loader::ps5_rumble::install(base, size, active);
+        larp_loader::weapon_key::install(base, size, trigger_log());
     }
 }
 
@@ -742,6 +963,9 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
     let mut found = lock_triggers(&HOOKED);
+    let mut titles = *TITLE_EFFECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -768,6 +992,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let target = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
         let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
         note_target(ty, target);
+        log_effect(target, ty, &values);
         // Targets: 0 and 1 the rumble motors (they reach the pad as rumble
         // already), 2 L2, 3 R2, 4 the light bar (lobomfz/VIctory-xmem#273).
         if target == 4 {
@@ -791,6 +1016,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let Some(effect) = super::ps5_trigger::decode(ty, &values) else {
             continue;
         };
+        titles[if target == 2 { 0 } else { 1 }] = Some(effect);
         // A release is no effect: the pad loop sends the pad its release.
         let bytes = super::ps5_trigger::encode(effect);
         *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
@@ -800,6 +1026,9 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
     *HOOKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+    *TITLE_EFFECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = titles;
 }
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
@@ -2770,6 +2999,10 @@ mod host {
                     Some(state)
                 })
             };
+            if let Some(Some(pad)) = &state {
+                super::note_brake_pull(pad.left_trigger);
+                super::note_buttons(pad.buttons);
+            }
             if let Some(state) = state
                 && let Some(asked) = set(state, pulse_update)
             {

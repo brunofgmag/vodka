@@ -1441,5 +1441,22 @@ export default {
   "You're up to date": "Hai già l’ultima versione",
   "Your settings, saves and shader cache are kept.": "Le impostazioni, i salvataggi e la cache degli shader verranno mantenuti.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} FG (2×)",
-  "{0} · {1} video memory": "{0} · {1} di memoria video"
+  "{0} · {1} video memory": "{0} · {1} di memoria video",
+  "Enhanced": "Migliorato",
+  "Light": "Leggero",
+  "Adaptive": "Adattivo",
+  "Normal": "Normale",
+  "Strong": "Forte",
+  "Firm": "Rigido",
+  "Like the throttle": "Come l'acceleratore",
+  "Triggers: style": "Grilletti: stile",
+  "Triggers: weapon pull": "Grilletti: resistenza arma",
+  "Triggers: firing vibration": "Grilletti: vibrazione di fuoco",
+  "Triggers: aiming (L2)": "Grilletti: mira (L2)",
+  "Triggers: car brake (L2)": "Grilletti: freno auto (L2)",
+  "Triggers: car throttle (R2)": "Grilletti: acceleratore auto (R2)",
+  "Triggers: brake end buzz": "Grilletti: vibrazione a fine freno",
+  "Triggers: car reverse (L2)": "Grilletti: retromarcia (L2)",
+  "Triggers: throw click": "Grilletti: clic di lancio",
+  "Triggers: free on weapon wheel": "Grilletti: liberi con la ruota armi"
 } satisfies Record<string, string>

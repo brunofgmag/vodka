@@ -34,7 +34,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{
+    BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, TriggerOption, When, size, size_of,
+};
 
 #[cfg(test)]
 pub(crate) use menu::first_binding_row;
@@ -159,6 +161,20 @@ static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
 static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
+
+// The DualSense trigger options of the F10 menu (Triggers page), in the order
+// of `TriggerOption::ALL`, read by the pad's thread; `u8::MAX`: left at default.
+static TRIGGERS: [AtomicU8; TriggerOption::ALL.len()] =
+    [const { AtomicU8::new(u8::MAX) }; TriggerOption::ALL.len()];
+
+/// An F10 trigger option's value (its choice's number), `None` at default.
+pub fn trigger_option(option: TriggerOption) -> Option<u8> {
+    let at = TriggerOption::ALL.iter().position(|&o| o == option)?;
+    match TRIGGERS[at].load(Ordering::Relaxed) {
+        u8::MAX => None,
+        v => Some(v),
+    }
+}
 
 /// Horizontal first-person FOV at 16:9, or None to leave the game in control.
 pub fn first_person_fov() -> Option<f32> {
@@ -334,6 +350,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::TreeFix | Target::Lod(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::TitleDenoisers => parse_title_denoisers_env(&text),
         Target::ColorFilter => parse_color_filter_env(&text),
+        Target::Trigger(_) => None,
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -403,6 +420,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
+        Target::Trigger(option) => {
+            if let Some(at) = TriggerOption::ALL.iter().position(|&o| o == option) {
+                let v = value.map_or(u8::MAX, |v| v.round().clamp(0.0, 4.0) as u8);
+                TRIGGERS[at].store(v, Ordering::Relaxed);
+            }
+        }
         Target::PerfAlerts => {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
@@ -458,6 +481,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::Trigger(_)
         | Target::Field { .. }
         | Target::OutputSize { .. }
         | Target::TreeFix
@@ -980,7 +1004,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TitleDenoisers
             | Target::Lod(_)
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => None,
+            | Target::StickCurve(_)
+            | Target::Trigger(_) => None,
         }
     }
 }
@@ -1030,7 +1055,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TitleDenoisers
             | Target::Lod(_)
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => {}
+            | Target::StickCurve(_)
+            | Target::Trigger(_) => {}
         }
     }
 }

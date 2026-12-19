@@ -1441,5 +1441,22 @@ export default {
   "You're up to date": "En son sürümü kullanıyorsunuz",
   "Your settings, saves and shader cache are kept.": "Ayarlarınız, oyun kayıtlarınız ve shader önbelleği korunur.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× kare oluşturma",
-  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}"
+  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}",
+  "Enhanced": "Geliştirilmiş",
+  "Light": "Hafif",
+  "Adaptive": "Uyarlanabilir",
+  "Normal": "Normal",
+  "Strong": "Güçlü",
+  "Firm": "Sert",
+  "Like the throttle": "Gaz gibi",
+  "Triggers: style": "Tetikler: stil",
+  "Triggers: weapon pull": "Tetikler: silah direnci",
+  "Triggers: firing vibration": "Tetikler: ateş titreşimi",
+  "Triggers: aiming (L2)": "Tetikler: nişan alma (L2)",
+  "Triggers: car brake (L2)": "Tetikler: araç freni (L2)",
+  "Triggers: car throttle (R2)": "Tetikler: araç gazı (R2)",
+  "Triggers: brake end buzz": "Tetikler: fren sonu titreşimi",
+  "Triggers: car reverse (L2)": "Tetikler: geri vites (L2)",
+  "Triggers: throw click": "Tetikler: fırlatma tıkı",
+  "Triggers: free on weapon wheel": "Tetikler: silah çarkında serbest"
 } satisfies Record<string, string>

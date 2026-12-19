@@ -1652,5 +1652,22 @@ export default {
   "You're up to date": "최신 버전입니다",
   "Your settings, saves and shader cache are kept.": "설정, 저장 데이터, 셰이더 캐시는 유지됩니다.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× 프레임 생성",
-  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}"
+  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}",
+  "Enhanced": "향상됨",
+  "Light": "가벼움",
+  "Adaptive": "적응형",
+  "Normal": "보통",
+  "Strong": "강함",
+  "Firm": "단단함",
+  "Like the throttle": "가속 페달처럼",
+  "Triggers: style": "트리거: 스타일",
+  "Triggers: weapon pull": "트리거: 무기 저항",
+  "Triggers: firing vibration": "트리거: 사격 진동",
+  "Triggers: aiming (L2)": "트리거: 조준 (L2)",
+  "Triggers: car brake (L2)": "트리거: 차량 브레이크 (L2)",
+  "Triggers: car throttle (R2)": "트리거: 차량 가속 (R2)",
+  "Triggers: brake end buzz": "트리거: 브레이크 끝 진동",
+  "Triggers: car reverse (L2)": "트리거: 차량 후진 (L2)",
+  "Triggers: throw click": "트리거: 투척 클릭",
+  "Triggers: free on weapon wheel": "트리거: 무기 휠에서 해제"
 } satisfies Record<string, string>

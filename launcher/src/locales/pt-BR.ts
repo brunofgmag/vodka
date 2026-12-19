@@ -1441,5 +1441,22 @@ export default {
   "You're up to date": "Você está na versão mais recente",
   "Your settings, saves and shader cache are kept.": "As configurações, os jogos salvos e o cache de shaders serão mantidos.",
   "{0} {1} + {0} FG 2×": "{0} em {1} + {0} FG 2×",
-  "{0} · {1} video memory": "{0} · {1} de memória de vídeo"
+  "{0} · {1} video memory": "{0} · {1} de memória de vídeo",
+  "Enhanced": "Aprimorado",
+  "Light": "Leve",
+  "Adaptive": "Adaptativo",
+  "Normal": "Normal",
+  "Strong": "Forte",
+  "Firm": "Firme",
+  "Like the throttle": "Como o acelerador",
+  "Triggers: style": "Gatilhos: estilo",
+  "Triggers: weapon pull": "Gatilhos: resistência da arma",
+  "Triggers: firing vibration": "Gatilhos: vibração ao atirar",
+  "Triggers: aiming (L2)": "Gatilhos: mirar (L2)",
+  "Triggers: car brake (L2)": "Gatilhos: freio do carro (L2)",
+  "Triggers: car throttle (R2)": "Gatilhos: acelerador do carro (R2)",
+  "Triggers: brake end buzz": "Gatilhos: vibração no fim do freio",
+  "Triggers: car reverse (L2)": "Gatilhos: ré do carro (L2)",
+  "Triggers: throw click": "Gatilhos: clique ao arremessar",
+  "Triggers: free on weapon wheel": "Gatilhos: livres na roda de armas"
 } satisfies Record<string, string>

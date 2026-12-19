@@ -1691,5 +1691,22 @@ export default {
   "You're up to date": "У вас последняя версия",
   "Your settings, saves and shader cache are kept.": "Настройки, сохранения и кэш шейдеров останутся на месте.",
   "{0} {1} + {0} FG 2×": "{0} «{1}» + генерация кадров {0} 2×",
-  "{0} · {1} video memory": "{0} · видеопамять: {1}"
+  "{0} · {1} video memory": "{0} · видеопамять: {1}",
+  "Enhanced": "Улучшенный",
+  "Light": "Лёгкий",
+  "Adaptive": "Адаптивный",
+  "Normal": "Обычный",
+  "Strong": "Сильный",
+  "Firm": "Жёсткий",
+  "Like the throttle": "Как газ",
+  "Triggers: style": "Курки: стиль",
+  "Triggers: weapon pull": "Курки: сопротивление оружия",
+  "Triggers: firing vibration": "Курки: вибрация при стрельбе",
+  "Triggers: aiming (L2)": "Курки: прицеливание (L2)",
+  "Triggers: car brake (L2)": "Курки: тормоз машины (L2)",
+  "Triggers: car throttle (R2)": "Курки: газ машины (R2)",
+  "Triggers: brake end buzz": "Курки: вибрация в конце тормоза",
+  "Triggers: car reverse (L2)": "Курки: задний ход (L2)",
+  "Triggers: throw click": "Курки: щелчок при броске",
+  "Triggers: free on weapon wheel": "Курки: свободны в колесе оружия"
 } satisfies Record<string, string>

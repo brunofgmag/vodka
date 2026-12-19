@@ -575,6 +575,12 @@ export const stickFields: string[] = [
   'right_stick_curve',
 ]
 
+/** The F10 Triggers page (adaptive triggers on a DualSense), shown with the controller. */
+export const triggerFields: string[] = [
+  'trigger_style', 'trigger_weapons', 'trigger_bursts', 'trigger_aim', 'trigger_brake',
+  'trigger_throttle', 'trigger_brake_buzz', 'trigger_reverse', 'trigger_throw_click', 'trigger_wheel_free',
+]
+
 /** Screen effects and camera settings. */
 export const postfxFields: string[] = [
   'motion_blur',

@@ -1441,5 +1441,22 @@ export default {
   "You're up to date": "Masz najnowszą wersję",
   "Your settings, saves and shader cache are kept.": "Ustawienia, zapisy gry i pamięć podręczna shaderów zostaną zachowane.",
   "{0} {1} + {0} FG 2×": "{0} {1} + generowanie klatek {0} 2×",
-  "{0} · {1} video memory": "{0} · pamięć wideo: {1}"
+  "{0} · {1} video memory": "{0} · pamięć wideo: {1}",
+  "Enhanced": "Ulepszony",
+  "Light": "Lekki",
+  "Adaptive": "Adaptacyjny",
+  "Normal": "Normalny",
+  "Strong": "Silny",
+  "Firm": "Twardy",
+  "Like the throttle": "Jak gaz",
+  "Triggers: style": "Spusty: styl",
+  "Triggers: weapon pull": "Spusty: opór broni",
+  "Triggers: firing vibration": "Spusty: wibracja przy strzale",
+  "Triggers: aiming (L2)": "Spusty: celowanie (L2)",
+  "Triggers: car brake (L2)": "Spusty: hamulec auta (L2)",
+  "Triggers: car throttle (R2)": "Spusty: gaz auta (R2)",
+  "Triggers: brake end buzz": "Spusty: wibracja końca hamulca",
+  "Triggers: car reverse (L2)": "Spusty: cofanie auta (L2)",
+  "Triggers: throw click": "Spusty: kliknięcie przy rzucie",
+  "Triggers: free on weapon wheel": "Spusty: luz przy kole broni"
 } satisfies Record<string, string>

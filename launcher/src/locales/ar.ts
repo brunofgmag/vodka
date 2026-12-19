@@ -1441,5 +1441,22 @@ export default {
   "You're up to date": "لديك أحدث إصدار",
   "Your settings, saves and shader cache are kept.": "سيُحتفظ بإعداداتك وملفات الحفظ وذاكرة التخزين المؤقت للمظللات.",
   "{0} {1} + {0} FG 2×": "{0} {1} + توليد الإطارات بتقنية {0} 2×",
-  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}"
+  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}",
+  "Enhanced": "محسّن",
+  "Light": "خفيف",
+  "Adaptive": "تكيّفي",
+  "Normal": "عادي",
+  "Strong": "قوي",
+  "Firm": "صلب",
+  "Like the throttle": "مثل دواسة الوقود",
+  "Triggers: style": "الزنادان: النمط",
+  "Triggers: weapon pull": "الزنادان: مقاومة السلاح",
+  "Triggers: firing vibration": "الزنادان: اهتزاز الإطلاق",
+  "Triggers: aiming (L2)": "الزنادان: التصويب (L2)",
+  "Triggers: car brake (L2)": "الزنادان: فرامل المركبة (L2)",
+  "Triggers: car throttle (R2)": "الزنادان: وقود المركبة (R2)",
+  "Triggers: brake end buzz": "الزنادان: اهتزاز نهاية الفرامل",
+  "Triggers: car reverse (L2)": "الزنادان: الرجوع للخلف (L2)",
+  "Triggers: throw click": "الزنادان: نقرة الرمي",
+  "Triggers: free on weapon wheel": "الزنادان: حرّان في عجلة الأسلحة"
 } satisfies Record<string, string>

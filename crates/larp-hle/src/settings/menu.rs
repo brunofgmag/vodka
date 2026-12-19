@@ -64,8 +64,9 @@ const PICTURE_PAGE: usize = 0;
 const HDR_FX_PAGE: usize = 1;
 const UNTESTED_PAGE: usize = 2;
 const CONTROLS_PAGE: usize = 3;
-const PAGE_COUNT: usize = 4;
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls"];
+const TRIGGERS_PAGE: usize = 4;
+const PAGE_COUNT: usize = 5;
+const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls", "Triggers"];
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -200,6 +201,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
             match def.page {
                 Page::Picture => picture_page(def.key) == page,
                 Page::Untested => page == UNTESTED_PAGE,
+                Page::Triggers => page == TRIGGERS_PAGE,
             }
         })
         .collect()
@@ -1046,6 +1048,7 @@ fn show(s: &mut State) {
         PICTURE_PAGE => "Display, performance, upscaling, and world density.",
         HDR_FX_PAGE => "HDR, camera, screen effects, and overlay options.",
         UNTESTED_PAGE => "Read by the title; their effect on this host is not known.",
+        TRIGGERS_PAGE => "DualSense on USB: adaptive triggers. Changes apply at once.",
         _ => unreachable!("Controls has its own panel"),
     };
     rows.push(row(
@@ -1239,7 +1242,7 @@ mod tests {
 
     #[test]
     fn title_tabs_fit_with_room_between_spans_on_every_page() {
-        let names = ["Picture", "HDR & FX", "Untested", "Controls"];
+        let names = ["Picture", "HDR & FX", "Untested", "Controls", "Triggers"];
         for page in 0..names.len() {
             let title = title_bar(page);
             assert_eq!(title.spans.len(), names.len() + 1);
@@ -1267,19 +1270,20 @@ mod tests {
     fn page_keys_and_arrows_wrap_and_preserve_scroll_positions() {
         let mut s = menu_with_options();
         assert_eq!(s.menu.page, 0);
-        for page in 0..4 {
+        for page in 0..PAGE_COUNT {
             assert_eq!(s.menu.page, page);
             assert_eq!((s.menu.cursor[page], s.menu.top[page]), (0, 0));
             act_on(&mut s, UP);
-            assert!(s.menu.top[page] > 0);
+            // The Triggers page fits whole, so it has nothing to scroll.
+            assert!(s.menu.top[page] > 0 || (page == TRIGGERS_PAGE && on_page(&s, page).len() <= VISIBLE));
             act_on(&mut s, NEXT_PAGE);
         }
         assert_eq!(s.menu.page, 0);
         let positions = (s.menu.cursor, s.menu.top);
         for (action, order) in [
-            (PREV_PAGE, [3, 2, 1, 0]),
-            (RIGHT, [1, 2, 3, 0]),
-            (LEFT, [3, 2, 1, 0]),
+            (PREV_PAGE, [4, 3, 2, 1, 0]),
+            (RIGHT, [1, 2, 3, 4, 0]),
+            (LEFT, [4, 3, 2, 1, 0]),
         ] {
             for page in order {
                 act_on(&mut s, action);
