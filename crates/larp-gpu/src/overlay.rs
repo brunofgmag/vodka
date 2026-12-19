@@ -824,7 +824,7 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
     (*number != drawn).then(|| (*number, panel.clone()))
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{areas, record};
 use copy::{Output as CornerOutput, Prepared, prepare_corner};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
@@ -1085,13 +1085,30 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
-        let texel = texel(format)?;
+        let placed = placed(host, format, width, height);
+        (!placed.is_empty()).then(|| {
+            placed
+                .into_iter()
+                .map(|(panel, [x, y, _, _])| {
+                    copy_panel(list, back, &panel, x, y);
+                    panel.buffer
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn areas(host: &crate::host::Host, format: DXGI_FORMAT, width: u32, height: u32) -> Vec<[u32; 4]> {
+        placed(host, format, width, height).into_iter().map(|(_, area)| area).collect()
+    }
+
+    fn placed(host: &crate::host::Host, format: DXGI_FORMAT, width: u32, height: u32) -> Vec<(Prepared, [u32; 4])> {
+        let mut placed = Vec::new();
+        let Some(texel) = texel(format) else { return placed };
         let shown = |place: Place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
         // The settings menu has the advisor's `Limiter:` row itself: no
         // alert or bar over the game while it shows.
         let menu = shown(Place::Middle);
         let mut room = Room { reserve_alert: !menu && shown(Place::Alert), ..Room::default() };
-        let mut buffers = Vec::new();
         // All visible panels share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         // In `PLACES`' order: the advisor's panel after those it avoids.
@@ -1105,7 +1122,7 @@ mod copy {
                 continue;
             }
             let output = Output::new(place, width, height, format, hdr_white);
-            let Some((buffer, [x, y, w, h])) = record_one(host, list, back, output, texel, place, room) else {
+            let Some((panel, [x, y, w, h])) = place_one(host, output, texel, place, room) else {
                 continue;
             };
             match place {
@@ -1113,25 +1130,24 @@ mod copy {
                 Place::Top => room.top_bottom = y + h,
                 Place::Middle | Place::Alert => {}
             }
-            buffers.push(buffer);
+            placed.push((panel, [x, y, w, h]));
         }
-        (!buffers.is_empty()).then_some(buffers)
+        placed
     }
 
-    /// [`record`] for the panel at `place`.
-    fn record_one(
+    /// [`placed`] for the panel at `place`.
+    fn place_one(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
         output: Output,
         texel: Texel,
         place: Place,
         room: Room,
-    ) -> Option<(ID3D12Resource, [u32; 4])> {
+    ) -> Option<(Prepared, [u32; 4])> {
         let Output { width, height, .. } = output;
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn(output)?;
-            return record_prepared(list, back, width, height, place, room, &ready);
+            let area = area_of(width, height, place, room, &ready)?;
+            return Some((ready, area));
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let d = fit_panel(&mut drawn, place, output, room, |number| changed_panel(place, number))?;
@@ -1144,7 +1160,8 @@ mod copy {
             let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
             d.panel = Some(prepare(host, &picture, output, texel, inset)?);
         }
-        record_prepared(list, back, width, height, place, room, d.panel.as_ref()?)
+        let panel = d.panel.as_ref()?;
+        Some((panel.clone(), area_of(width, height, place, room, panel)?))
     }
 
     /// Cache the generation even when it cannot fit. Changing output or
@@ -1186,20 +1203,10 @@ mod copy {
         Some(d)
     }
 
-    /// Records the copy of `panel` at `place`; the buffer copied from, and
-    /// where it went: x, y, width and height.
-    fn record_prepared(
-        list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
-        width: u32,
-        height: u32,
-        place: Place,
-        room: Room,
-        panel: &Prepared,
-    ) -> Option<(ID3D12Resource, [u32; 4])> {
-        let Prepared { buffer, footprint, inset } = panel;
-        let inset = *inset;
-        let f = footprint.Footprint;
+    /// Where `panel` goes at `place`: x, y, width and height.
+    fn area_of(width: u32, height: u32, place: Place, room: Room, panel: &Prepared) -> Option<[u32; 4]> {
+        let inset = panel.inset;
+        let f = panel.footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
@@ -1209,6 +1216,11 @@ mod copy {
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
+        Some([x, y, f.Width, f.Height])
+    }
+
+    fn copy_panel(list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, panel: &Prepared, x: u32, y: u32) {
+        let Prepared { buffer, footprint, .. } = panel;
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1225,7 +1237,6 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some((buffer.clone(), [x, y, f.Width, f.Height]))
     }
 
     #[cfg(test)]

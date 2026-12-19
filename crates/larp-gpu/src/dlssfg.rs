@@ -77,6 +77,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Re
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -2322,10 +2323,9 @@ fn use_warped_picture(path: Option<crate::framewarp::WarpPath>, warped: bool, re
     }
 }
 
-// The panel is drawn after the game UI and would be missing from the mask.
-fn mask_supported(plane: DXGI_FORMAT, back: DXGI_FORMAT, panel: bool) -> bool {
+fn mask_supported(plane: DXGI_FORMAT, back: DXGI_FORMAT) -> bool {
     let rgba = |f| matches!(f, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM);
-    !panel && rgba(plane) && (rgba(back) || back == DXGI_FORMAT_R10G10B10A2_UNORM)
+    rgba(plane) && (rgba(back) || back == DXGI_FORMAT_R10G10B10A2_UNORM)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2335,12 +2335,19 @@ enum UiMask {
     Empty,
 }
 
-fn ui_mask(planes: [Option<DXGI_FORMAT>; 2], back: DXGI_FORMAT, panel: bool, kept: bool) -> UiMask {
+fn ui_mask(planes: [Option<DXGI_FORMAT>; 2], back: DXGI_FORMAT, kept: bool) -> UiMask {
     match planes {
-        [Some(plane), None] if mask_supported(plane, back, panel) => UiMask::Plane,
-        [None, None] if kept && !panel => UiMask::Empty,
+        [Some(plane), None] if mask_supported(plane, back) => UiMask::Plane,
+        [None, None] if kept => UiMask::Empty,
         _ => UiMask::Off,
     }
+}
+
+fn panel_rects(areas: &[[u32; 4]]) -> Vec<RECT> {
+    areas
+        .iter()
+        .map(|&[x, y, w, h]| RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 })
+        .collect()
 }
 
 fn note_ui_mask(mask: UiMask, planes: usize, panel: bool) {
@@ -2479,7 +2486,7 @@ fn streamline_frame(
     // Only a single extra plane gives us an unambiguous opacity source.
     // Size it independently of the scene, even after a resize with FG off.
     let source = if ui_enabled() && p.ui_refused != Some(count) && hudless.is_some() {
-        ui_mask([over.first().map(|plane| plane.1), over.get(1).map(|plane| plane.1)], format, panel, p.ui_kept)
+        ui_mask([over.first().map(|plane| plane.1), over.get(1).map(|plane| plane.1)], format, p.ui_kept)
     } else {
         UiMask::Off
     };
@@ -2496,6 +2503,11 @@ fn streamline_frame(
         p.ui_alpha.as_ref().map(|(_, mask)| (over.first().filter(|_| source == UiMask::Plane), mask.clone()))
     } else {
         None
+    };
+    let panels = if ui.is_some() && panel {
+        panel_rects(&crate::overlay::areas(host, format, window[0], window[1]))
+    } else {
+        Vec::new()
     };
     let mut masked = false;
     let mut tagged = false;
@@ -2593,6 +2605,9 @@ fn streamline_frame(
             unsafe {
                 list.ResourceBarrier(&[transition(mask, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                 list.ClearRenderTargetView(host.rtv(0, Some(mask), None), &[0.0; 4], None);
+                if !panels.is_empty() {
+                    list.ClearRenderTargetView(host.rtv(0, Some(mask), None), &[1.0; 4], Some(&panels));
+                }
                 list.ResourceBarrier(&[transition(mask, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
             }
             masked = true;
@@ -2607,6 +2622,9 @@ fn streamline_frame(
                 masked = crate::planes::record(
                     host, list, mask, window, DXGI_FORMAT_R8_UNORM, &plane.texture, *viewed, crate::planes::Layer::Scene,
                 );
+                if masked && !panels.is_empty() {
+                    list.ClearRenderTargetView(host.rtv(0, Some(mask), None), &[1.0; 4], Some(&panels));
+                }
                 list.ResourceBarrier(&[transition(mask, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                 crate::barriers::record_textures(list, &unread);
             }
@@ -3228,11 +3246,10 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::*;
         let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
         let hdr = DXGI_FORMAT_R10G10B10A2_UNORM;
-        assert!(super::mask_supported(rgba, rgba, false));
-        assert!(super::mask_supported(DXGI_FORMAT_B8G8R8A8_UNORM, hdr, false));
-        assert!(!super::mask_supported(rgba, rgba, true));
-        assert!(!super::mask_supported(hdr, rgba, false));
-        assert!(!super::mask_supported(rgba, DXGI_FORMAT_UNKNOWN, false));
+        assert!(super::mask_supported(rgba, rgba));
+        assert!(super::mask_supported(DXGI_FORMAT_B8G8R8A8_UNORM, hdr));
+        assert!(!super::mask_supported(hdr, rgba));
+        assert!(!super::mask_supported(rgba, DXGI_FORMAT_UNKNOWN));
     }
 
     #[test]
@@ -3241,15 +3258,21 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::*;
         let ui = Some(DXGI_FORMAT_R8G8B8A8_UNORM);
         let back = DXGI_FORMAT_R10G10B10A2_UNORM;
-        let mask = |planes, panel, kept| super::ui_mask(planes, back, panel, kept);
-        assert_eq!(mask([ui, None], false, false), Plane);
-        assert_eq!(mask([ui, None], false, true), Plane);
-        assert_eq!(mask([None, None], false, true), Empty);
-        assert_eq!(mask([None, None], false, false), Off);
-        assert_eq!(mask([None, None], true, true), Off);
-        assert_eq!(mask([ui, None], true, true), Off);
-        assert_eq!(mask([ui, ui], false, true), Off);
-        assert_eq!(mask([Some(back), None], false, true), Off);
+        let mask = |planes, kept| super::ui_mask(planes, back, kept);
+        assert_eq!(mask([ui, None], false), Plane);
+        assert_eq!(mask([ui, None], true), Plane);
+        assert_eq!(mask([None, None], true), Empty);
+        assert_eq!(mask([None, None], false), Off);
+        assert_eq!(mask([ui, ui], true), Off);
+        assert_eq!(mask([Some(back), None], true), Off);
+    }
+
+    #[test]
+    fn the_panels_are_marked_in_the_ui_mask_where_they_are_drawn() {
+        let rects = super::panel_rects(&[[36, 40, 500, 200], [1200, 0, 10, 20]]);
+        let sides: Vec<[i32; 4]> = rects.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect();
+        assert_eq!(sides, [[36, 40, 536, 240], [1200, 0, 1210, 20]]);
+        assert!(super::panel_rects(&[]).is_empty());
     }
 
     #[test]
